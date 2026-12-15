@@ -450,6 +450,9 @@ async def inspect_pdf_tool(
     path = str(args.get("path") or "").strip()
     if not path:
         return json.dumps({"ok": False, "error": "path is required"}), None
+    ext = path.lower().rsplit(".", 1)[-1] if "." in path else ""
+    if ext in ("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"):
+        return json.dumps({"ok": False, "error": f"Raster image (.{ext}): call `view_image` instead of `view_pdf`."}), None
     try:
         region = validate_box(args.get("region"), default=[0.0, 0.0, 1.0, 1.0]) or (0.0, 0.0, 1.0, 1.0)
     except ValueError as exc:

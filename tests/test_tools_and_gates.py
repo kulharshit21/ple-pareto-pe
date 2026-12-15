@@ -386,6 +386,51 @@ class TestToolsAndGates(unittest.TestCase):
                 self.assertFalse(pe_ok)
                 self.assertTrue(any("#DIV/0!" in it for it in pe_issues))
 
+                # Test Office XML extraction (.docx & .xlsx) in readonly read_file and binary guard
+                import zipfile as _zf
+
+                docx_p = Path(td) / "memo.docx"
+                doc_xml = (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                    "<w:p><w:r><w:t>Certified D=118 min</w:t></w:r></w:p>"
+                    "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>S</w:t></w:r></w:p></w:tc>"
+                    "<w:tc><w:p><w:r><w:t>131 min</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                    "</w:body></w:document>"
+                )
+                with _zf.ZipFile(docx_p, "w") as z:
+                    z.writestr("word/document.xml", doc_xml)
+                ro_docx, _ = await agent2.run_tool("read_file", json.dumps({"path": str(docx_p)}), readonly_mode=True)
+                self.assertIn("Certified D=118 min", ro_docx)
+                self.assertIn("| S | 131 min |", ro_docx)
+
+                ro_xlsx, _ = await agent2.run_tool("read_file", json.dumps({"path": str(bad_xlsx)}), readonly_mode=True)
+                self.assertIn("[EXCEL_ERROR]", ro_xlsx)
+                self.assertIn("#DIV/0!", ro_xlsx)
+
+                raw_zip = Path(td) / "archive.bin"
+                raw_zip.write_bytes(b"PK\x03\x04abcdefg")
+                ro_bin, _ = await agent2.run_tool("read_file", json.dumps({"path": str(raw_zip)}), readonly_mode=True)
+                self.assertFalse(json.loads(ro_bin)["ok"])
+
+                # Test MCPHub.find_tools directly via mcp_find
+                agent2.mcp.schemas_by_server["eng_app_v2"] = [{
+                    "name": "get_pipe_sizing",
+                    "description": "Query pipe diameter",
+                    "schema": {"type": "function", "function": {"name": "mcp_eng_app_v2__get_pipe_sizing", "parameters": {"type": "object", "properties": {}}}},
+                }]
+                found_txt, _ = await agent2.run_tool("mcp_find", '{"query":"pipe"}')
+                self.assertIn("get_pipe_sizing", found_txt)
+
+                # Test view_pdf rejects .png and view_image nudges on >4 repeats of same sheet
+                png_sheet = Path(td) / "plan.png"
+                Image.new("RGB", (64, 64), (100, 120, 140)).save(png_sheet, format="PNG")
+                pdf_on_png, _ = await agent2.run_tool("view_pdf", json.dumps({"path": str(png_sheet)}))
+                self.assertFalse(json.loads(pdf_on_png)["ok"])
+                for i in range(5):
+                    vtxt, _ = await agent2.run_tool("view_image", json.dumps({"path": str(png_sheet)}))
+                self.assertIn("Inspected 'plan.png' 5 times", vtxt)
+
         asyncio.run(_run())
 
 

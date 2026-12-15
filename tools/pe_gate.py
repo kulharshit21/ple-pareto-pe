@@ -21,7 +21,15 @@ os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/o
 roots = []
 seen_inodes = set()
 seen_dirs = set()
-for r in (os.getcwd(), "/filesystem", "/app"):
+cwd_real = os.path.realpath(os.getcwd())
+cand_roots = [os.getcwd()]
+if os.path.basename(cwd_real) in ("project", "workspace"):
+    parent_dir = os.path.dirname(cwd_real)
+    if os.path.isdir(os.path.join(parent_dir, "output")):
+        cand_roots.append(parent_dir)
+if cwd_real in os_roots and os.path.isdir("/filesystem"):
+    cand_roots.append("/filesystem")
+for r in cand_roots:
     if os.path.isdir(r):
         rp = os.path.realpath(r)
         if rp in os_roots:
@@ -141,7 +149,9 @@ PE_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Use ONLY your read-only inspection tools (`read_file`, `view_image`/`view_pdf` if available, "
     "`manage_facts` action='list', and read-only MCP query tools).\n"
-    "- Check actual deliverable files written in the workspace against the prompt's stated requirements.\n"
+    "- `read_file` automatically extracts structured text/tables from `.docx` and sheets/formulas/cached values "
+    "from `.xlsx`/`.xlsm`/`.pptx` directly — never ask the worker to invent unrequested `.txt`/`.pdf` twins.\n"
+    "- Check actual deliverable files written inside the authoritative task workdir against stated requirements.\n"
     "- Look specifically for unverified numbers, sign/unit flips, missing deliverable sheets/sections, "
     "empty placeholders, stale revisions relied upon by mistake, or unaddressed safety/code hard constraints.\n"
     "- Respond starting with `PASS` on the first line ONLY if all requirements and constraints verify cleanly. "

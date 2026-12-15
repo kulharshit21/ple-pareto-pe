@@ -41,7 +41,7 @@ from tools.pe_gate import (
     restore_zero_byte_deliverables,
     run_layer1_audit,
 )
-from tools.sandbox import SANDBOX_PROMPT_NOTE, stage_eng_helpers
+from tools.sandbox import SANDBOX_PROMPT_NOTE, extract_readable_file, stage_eng_helpers
 from tools.vision import (
     VIEW_IMAGE_SCHEMA,
     VIEW_PDF_SCHEMA,
@@ -76,27 +76,34 @@ CONTEXT_LIMITS = (
 
 COMPACT_AT_DEFAULTS = (
     ("gpt-oss-120b", 85_000),
-    ("claude-opus-5-5", 140_000),
-    ("claude-", 140_000),
-    ("glm-5", 140_000),
-    ("llama-4", 140_000),
+    ("claude-opus-5-5", 120_000),
+    ("claude-", 120_000),
+    ("deepseek", 90_000),
+    ("qwen", 85_000),
+    ("nemotron", 95_000),
+    ("kimi", 110_000),
+    ("glm-", 100_000),
     ("gemma-4", 85_000),
-    ("gemini-4", 180_000),
-    ("gemini-3", 180_000),
+    ("llama-4", 110_000),
+    ("gemini-4", 150_000),
+    ("gemini-3", 150_000),
 )
 
 SYSTEM_PROMPT = (
     "You are an autonomous Principal Physical Engineer executing complex real-world engineering tasks "
     "(Structural, Civil, Electrical, Mechanical).\n"
     "Workflow discipline:\n"
-    "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings.\n"
-    "2. Read specs, schedules, emails, and drawings thoroughly. On PDF sheets or images with schematics/details, "
-    "call `view_pdf` / `view_image` directly rather than flooding context with raw dumps; record governing values "
-    "and hard constraints via `manage_facts`.\n"
+    "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings. "
+    "Always write deliverables inside the authoritative task `workdir` (or the exact path stated in the prompt), "
+    "never a parent folder above `workdir`.\n"
+    "2. Read specs, schedules, emails, and drawings systematically. On PDF sheets or images, call `view_pdf` / "
+    "`view_image` (with normalized `crop_box`) directly — avoid writing custom `/tmp/crop.py` loops or zooming "
+    "into the same sheet repeatedly; record governing values and hard constraints immediately via `manage_facts`.\n"
     "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
     "Python via `bash` (never guess arithmetic or convert IP/SI units mentally).\n"
-    "4. Work iteratively toward concrete deliverables: generate/update required files early, audit generated "
-    "spreadsheets (`.xlsx`/`.xlsm`), documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
+    "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
+    "are mapped (within your first ~50–60 turns on long tasks), audit generated spreadsheets (`.xlsx`/`.xlsm`), "
+    "documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
     "5. Do not leave detached `env -i` background processes running. Only report verified files, numbers, "
     "and observed command results in your final response."
 )
@@ -128,7 +135,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 text file (up to line/char limit) inside the task container.",
+            "description": "Read a UTF-8 text file or Office deliverable (.docx/.xlsx/.xlsm/.pptx) inside the task container.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -298,7 +305,7 @@ def default_compact_at(model_name: str) -> int:
     for prefix, val in COMPACT_AT_DEFAULTS:
         if prefix in low:
             return val
-    return 140_000
+    return 95_000
 
 
 def clip(text: str, max_chars: int = DEFAULT_TOOL_RESULT_CHARS) -> str:
@@ -728,6 +735,9 @@ class MCPHub:
             for it in items:
                 out.append(it["schema"])
         return out
+
+    def find_tools(self, query: str, server: str | None = None) -> str:
+        """Search loaded MCP tool schemas by case-insensitive keyword or server."""
         q = (query or "").strip().lower()
         hits: list[dict[str, Any]] = []
         for sname, items in self.schemas_by_server.items():
@@ -823,6 +833,7 @@ class EngineeringAgent:
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
+        self.vision_calls_by_path: dict[str, int] = {}
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1123,15 +1134,10 @@ class EngineeringAgent:
                 return json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."}), None
             try:
                 raw = await self.session.read_file(path)
-                if b"\x00" in raw[:4096]:
-                    return json.dumps({"ok": False, "error": f"Binary file ({len(raw)} bytes); inspect via bash python3."}), None
-                lines = raw.decode("utf-8", "replace").splitlines()
-                sliced = lines[offset - 1 : offset - 1 + limit]
-                numbered = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sliced))
-                return clip(
-                    f"Showing lines {offset}-{offset + len(sliced) - 1} of {len(lines)}:\n{numbered}",
-                    self.cfg.tool_result_chars,
-                ), None
+                ok_read, formatted = extract_readable_file(raw, path, offset=offset, limit=limit)
+                if not ok_read:
+                    return formatted, None
+                return clip(formatted, self.cfg.tool_result_chars), None
             except Exception as exc:
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
 
@@ -1165,7 +1171,17 @@ class EngineeringAgent:
         if name == "view_image":
             if self.vision_runtime_disabled or not self.cfg.enable_vision:
                 return json.dumps({"ok": False, "error": "vision disabled or unsupported by current model"}), None
-            return await inspect_image_tool(self.session, args, timeout_sec=min(45, self.exec_timeout(45)))
+            out_txt, img = await inspect_image_tool(self.session, args, timeout_sec=min(45, self.exec_timeout(45)))
+            vpath = os.path.basename(str(args.get("path") or "").strip())
+            if vpath and img is not None:
+                cnt = self.vision_calls_by_path.get(vpath, 0) + 1
+                self.vision_calls_by_path[vpath] = cnt
+                if cnt > 4:
+                    out_txt += (
+                        f"\n[HARNESS NOTE] Inspected '{vpath}' {cnt} times. Record extracted dimensions in "
+                        "`manage_facts` now and move to calculations/deliverable creation rather than re-cropping."
+                    )
+            return out_txt, img
 
         if name == "view_pdf":
             if self.vision_runtime_disabled or not self.cfg.enable_vision:
@@ -1353,7 +1369,14 @@ class EngineeringAgent:
                 await emit_telem(self.session, "manifest", ok="false", err=mstats.get("error", "failed"))
 
         sys_text = SYSTEM_PROMPT + (SANDBOX_PROMPT_NOTE if self.cfg.enable_sandbox else "")
+        wd = getattr(self.session, "workdir", "") or ""
         user_text = self.session.instruction
+        if wd:
+            user_text = (
+                f"{user_text}\n\n[WORKDIR CONTRACT] Authoritative task workdir: `{wd}`. "
+                f"Create `output/` and deliverables inside `{wd}` (unless an explicit absolute path in `{wd}` is stated; "
+                "never write to parent `/app/output/`)."
+            )
         if manifest_text:
             user_text = f"{user_text}\n\n{manifest_text}"
 

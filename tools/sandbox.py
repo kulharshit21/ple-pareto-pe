@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
+import re
+import zipfile
+from xml.etree import ElementTree as ET
+
 import taskbridge
 
 from tools import exec_succeeded
@@ -309,6 +316,201 @@ SANDBOX_PROMPT_NOTE = (
     "- Available helpers: `eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
     "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)`."
 )
+
+
+_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
+
+
+def _col_sort_key(ref: str) -> tuple[int, str]:
+    m = re.match(r"^([A-Za-z]+)(\d+)$", ref or "")
+    if not m:
+        return (10**9, ref)
+    col_str, row_str = m.group(1).upper(), m.group(2)
+    col_num = 0
+    for ch in col_str:
+        col_num = col_num * 26 + (ord(ch) - 64)
+    return (int(row_str), f"{col_num:06d}")
+
+
+def _extract_docx_lines(raw: bytes) -> list[str]:
+    """Extract DOCX paragraphs, tables, and media counts using pure stdlib."""
+    out: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        names = set(zf.namelist())
+        media = [n for n in names if n.startswith("word/media/")]
+        if "word/document.xml" not in names:
+            return ["[Invalid DOCX: missing word/document.xml]"]
+        out.append(f"[DOCX Archive: {len(media)} media file(s)]")
+        xml_targets = [n for n in sorted(names) if re.match(r"^word/(?:document|header\d*|footer\d*)\.xml$", n)]
+        # Put document.xml first
+        if "word/document.xml" in xml_targets:
+            xml_targets.remove("word/document.xml")
+            xml_targets.insert(0, "word/document.xml")
+        for target in xml_targets:
+            root = ET.fromstring(zf.read(target))
+            if target != "word/document.xml":
+                out.append(f"--- {target} ---")
+            container = next((e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "body"), root)
+            for child in list(container):
+                ctag = child.tag.rsplit("}", 1)[-1]
+                if ctag == "p":
+                    txt = "".join(t.text for t in child.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
+                    if txt:
+                        out.append(txt)
+                elif ctag == "tbl":
+                    for tr in child:
+                        if tr.tag.rsplit("}", 1)[-1] != "tr":
+                            continue
+                        cells = [
+                            "".join(t.text for t in tc.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip().replace("\n", " ")
+                            for tc in tr
+                            if tc.tag.rsplit("}", 1)[-1] == "tc"
+                        ]
+                        if any(cells):
+                            out.append("| " + " | ".join(cells) + " |")
+                elif ctag == "sdt":
+                    for p in child.iter():
+                        if p.tag.rsplit("}", 1)[-1] == "p":
+                            txt = "".join(t.text for t in p.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
+                            if txt:
+                                out.append(txt)
+    return out
+
+
+def _extract_xlsx_lines(raw: bytes) -> list[str]:
+    """Extract XLSX/XLSM sheet structure, formulas, cached values, and error flags using stdlib."""
+    out: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root:
+                if si.tag.rsplit("}", 1)[-1] != "si":
+                    continue
+                shared.append("".join(t.text for t in si.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text))
+
+        sheet_entries: list[tuple[str, str]] = []
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rr:
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if tgt and not tgt.startswith("xl/"):
+                    tgt = f"xl/{tgt}"
+                rels_map[rid] = tgt
+        if "xl/workbook.xml" in names:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for sh in wb_root.iter():
+                if sh.tag.rsplit("}", 1)[-1] != "sheet":
+                    continue
+                sname = sh.attrib.get("name", "Sheet")
+                rid = ""
+                for k, v in sh.attrib.items():
+                    if k.endswith("}id") or k == "id":
+                        rid = v
+                        break
+                sp = rels_map.get(rid, "")
+                if sp in names:
+                    sheet_entries.append((sname, sp))
+        if not sheet_entries:
+            sheet_entries = [(os.path.basename(n), n) for n in sorted(names) if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)]
+
+        out.append(f"[XLSX Workbook: {len(sheet_entries)} sheet(s)]")
+        for sname, sp in sheet_entries:
+            out.append(f"=== Sheet: {sname} ({sp}) ===")
+            ws_root = ET.fromstring(zf.read(sp))
+            rows_seen = 0
+            for c in ws_root.iter():
+                if c.tag.rsplit("}", 1)[-1] != "c":
+                    continue
+                ref = c.attrib.get("r", "")
+                ctype = c.attrib.get("t", "")
+                formula = ""
+                val = ""
+                inline_txt = ""
+                for ch in c:
+                    lt = ch.tag.rsplit("}", 1)[-1]
+                    if lt == "f" and ch.text is not None:
+                        formula = ch.text
+                    elif lt == "v" and ch.text is not None:
+                        val = ch.text
+                    elif lt == "is":
+                        inline_txt = "".join(t.text for t in ch.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text)
+                if ctype == "s" and val.isdigit():
+                    idx = int(val)
+                    val_disp = shared[idx] if 0 <= idx < len(shared) else val
+                elif ctype == "inlineStr":
+                    val_disp = inline_txt
+                else:
+                    val_disp = val
+                if not formula and val_disp == "":
+                    continue
+                err_flag = " [EXCEL_ERROR]" if (ctype == "e" or any(tok in val_disp for tok in _XLSX_ERR_TOKENS)) else ""
+                if formula:
+                    cell_txt = f"  {ref}: ={formula} [val={val_disp or 'UNCACHED'}]{err_flag}"
+                else:
+                    cell_txt = f"  {ref}: {val_disp}{err_flag}"
+                out.append(cell_txt)
+                rows_seen += 1
+                if rows_seen >= 600:
+                    out.append("  ... [sheet preview truncated at 600 non-empty cells] ...")
+                    break
+    return out
+
+
+def _extract_pptx_lines(raw: bytes) -> list[str]:
+    """Extract PPTX slide text runs in slide order using stdlib."""
+    out: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        slides = sorted(
+            [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
+            key=lambda p: int(re.search(r"slide(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
+        )
+        out.append(f"[PPTX Presentation: {len(slides)} slide(s)]")
+        for s in slides:
+            out.append(f"=== {s} ===")
+            root = ET.fromstring(zf.read(s))
+            for p in root.iter():
+                if p.tag.rsplit("}", 1)[-1] == "p":
+                    txt = "".join(t.text for t in p.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
+                    if txt:
+                        out.append(f"  {txt}")
+    return out
+
+
+def extract_readable_file(raw: bytes, path: str, offset: int = 1, limit: int = 250) -> tuple[bool, str]:
+    """Render UTF-8 text or Office XML (.docx/.xlsx/.xlsm/.pptx) cleanly for Worker and Read-Only PE."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
+        return False, json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."})
+    if ext == ".pdf" or raw.startswith(b"%PDF-"):
+        return False, json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."})
+
+    if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
+        if not raw.startswith(b"PK"):
+            return False, json.dumps({"ok": False, "error": f"File {path} is not a valid OpenXML ZIP container ({len(raw)} bytes)."})
+        try:
+            if ext == ".docx":
+                lines = _extract_docx_lines(raw)
+            elif ext in (".xlsx", ".xlsm"):
+                lines = _extract_xlsx_lines(raw)
+            else:
+                lines = _extract_pptx_lines(raw)
+        except Exception as exc:
+            return False, json.dumps({"ok": False, "error": f"Failed parsing {ext}: {type(exc).__name__}: {exc}"})
+    else:
+        if b"\x00" in raw[:8192] or raw.startswith((b"PK\x03\x04", b"\x89PNG\r\n", b"\xff\xd8\xff", b"\xd0\xcf\x11\xe0")):
+            return False, json.dumps({"ok": False, "error": f"Binary file ({len(raw)} bytes, ext={ext or 'none'}); inspect via `bash` python3."})
+        lines = raw.decode("utf-8", "replace").splitlines()
+
+    total = len(lines)
+    start = max(1, offset)
+    sliced = lines[start - 1 : start - 1 + max(1, limit)]
+    end = start + len(sliced) - 1 if sliced else start - 1
+    numbered = "\n".join(f"{start + i}: {ln}" for i, ln in enumerate(sliced))
+    return True, f"Showing lines {start}-{end} of {total}:\n{numbered}"
 
 
 async def stage_eng_helpers(session: taskbridge.Session) -> bool:

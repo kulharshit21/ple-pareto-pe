@@ -39,7 +39,14 @@ skip_dirs = {
     "dist", ".pytest_cache", ".mypy_cache", ".cache", "_ple_runtime", "_ple_backup",
 }
 os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
-roots_raw = [os.getcwd(), "/filesystem", "/app"]
+cwd_real = os.path.realpath(os.getcwd())
+roots_raw = [os.getcwd()]
+if os.path.basename(cwd_real) in ("project", "workspace"):
+    parent_dir = os.path.dirname(cwd_real)
+    if os.path.isdir(os.path.join(parent_dir, "output")):
+        roots_raw.append(parent_dir)
+if cwd_real in os_roots and os.path.isdir("/filesystem"):
+    roots_raw.append("/filesystem")
 flag_re = re.compile(
     r"(?i)(?:^|[^a-z0-9])(rev(?:ision)?|addend(?:um|a)?|draft|void|superseded|final|ifc|as[-_]?built)(?:[^a-z0-9]|$)"
 )
