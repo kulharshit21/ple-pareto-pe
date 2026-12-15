@@ -229,6 +229,72 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(agent.last_real_tokens, 0)
             self.assertTrue(any("Voltage = 480 V" in str(m.get("content")) for m in long_msgs))
 
+            # Context-optimization audit checks:
+            # 1) format_dropped_for_summary omits reasoning_content/thinking_blocks/base64 image payloads
+            from tools.ledger import ObservationStore, mask_observations_batch
+
+            dense_summary_in = harness.format_dropped_for_summary([
+                {
+                    "role": "assistant",
+                    "reasoning_content": "SECRET_LONG_THOUGHT_DUMP",
+                    "thinking_blocks": [{"thinking": "SECRET_BLOCK", "signature": "s"}],
+                    "content": "Checked feeder F-1",
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Drawing attached"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,VERY_LONG_B64"}},
+                    ],
+                },
+            ])
+            self.assertIn("Checked feeder F-1", dense_summary_in)
+            self.assertNotIn("SECRET_LONG_THOUGHT_DUMP", dense_summary_in)
+            self.assertNotIn("VERY_LONG_B64", dense_summary_in)
+
+            # 2) ObservationStore + batched masking + Gotcha #4 debug shield + obs:// retrieval
+            big_txt = "LINE_HEADER\n" + ("measurement=123.4 kW; clause=NEC 220.40\n" * 60) + "FINAL_TOTAL=7404"
+            mask_msgs = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "usr"},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": big_txt},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "function": {"name": "manage_facts", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "F-001 recorded " + ("x" * 1500)},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c3", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c3", "content": '{"ok": false, "error": "trace"} ' + ("err\n" * 400)},
+                {"role": "assistant", "content": "recent1"},
+                {"role": "tool", "tool_call_id": "r1", "content": '{"exit_code": 1, "output": "Traceback (most recent call last):\\nValueError"}'},
+                {"role": "assistant", "content": "recent2"},
+                {"role": "user", "content": "recent3"},
+            ]
+            store = ObservationStore()
+            # With recent error in last 3 tool messages, debug_shield activates and shields c3 error!
+            res_dbg = mask_observations_batch(mask_msgs, store, keep_recent_results=4)
+            self.assertTrue(res_dbg["debug_shield"])
+            self.assertEqual(res_dbg["masked"], 1)  # c1 masked, c2 (manage_facts) skipped, c3 (error) shielded
+            self.assertIn("[Obs:obs_0001", mask_msgs[3]["content"])
+            self.assertIn("F-001 recorded", mask_msgs[5]["content"])
+            self.assertIn('"ok": false', mask_msgs[7]["content"])
+
+            # Retrieve obs_0001 directly via read_file
+            agent.obs_store = store
+            got_obs, _ = await agent.run_tool("read_file", '{"path":"obs://obs_0001","offset":1,"limit":5}')
+            self.assertIn("LINE_HEADER", got_obs)
+
+            # Once 3 consecutive recent tool turns succeed without error, older error output CAN be masked
+            mask_msgs[9]["content"] = '{"exit_code": 0, "output": "all green"}'
+            mask_msgs.extend([
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "r2", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "r2", "content": '{"exit_code": 0, "output": "verified 1"}'},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "r3", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "r3", "content": '{"exit_code": 0, "output": "verified 2"}'},
+            ])
+            res_clean = mask_observations_batch(mask_msgs, store, keep_recent_results=4)
+            self.assertFalse(res_clean["debug_shield"])
+            self.assertEqual(res_clean["masked"], 1)
+            self.assertIn("[Obs:obs_0002", mask_msgs[7]["content"])
+
         asyncio.run(_run())
 
 

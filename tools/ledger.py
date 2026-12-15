@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 VALID_KINDS = ("input", "hard_constraint", "objective")
@@ -176,3 +177,128 @@ class FactLedger:
             lines.append(line)
             used += len(line) + 1
         return "\n".join(lines)
+
+
+OBS_MASK_MIN_CHARS = 1200
+OBS_MAX_ENTRIES = 300
+OBS_MAX_BYTES = 20_000_000
+_ERR_OUT_RE = re.compile(
+    r'(?i)("ok"\s*:\s*false|"exit_code"\s*:\s*[1-9]\d*|traceback \(most recent call last\)|^error:|modulenotfounderror|permissionerror)',
+)
+
+
+def looks_like_error_output(content: str) -> bool:
+    """Return True when a tool result contains execution failure or traceback signals."""
+    if not content:
+        return False
+    return bool(_ERR_OUT_RE.search(content[:2500]))
+
+
+class ObservationStore:
+    """Bounded external store for masked verbose tool outputs supporting `obs://<id>` retrieval."""
+
+    def __init__(self, max_entries: int = OBS_MAX_ENTRIES, max_bytes: int = OBS_MAX_BYTES) -> None:
+        self._items: dict[str, str] = {}
+        self._order: list[str] = []
+        self._total_bytes = 0
+        self._seq = 0
+        self._max_entries = max(16, max_entries)
+        self._max_bytes = max(1_000_000, max_bytes)
+
+    def store(self, content: str) -> str:
+        self._seq += 1
+        ref_id = f"obs_{self._seq:04d}"
+        self._items[ref_id] = content
+        self._order.append(ref_id)
+        self._total_bytes += len(content)
+        while len(self._order) > self._max_entries or self._total_bytes > self._max_bytes:
+            if not self._order:
+                break
+            oldest = self._order.pop(0)
+            old_val = self._items.pop(oldest, "")
+            self._total_bytes -= len(old_val)
+        return ref_id
+
+    def retrieve(self, path_or_id: str) -> str | None:
+        key = (path_or_id or "").strip()
+        if key.startswith("obs://"):
+            key = key[6:].strip()
+        return self._items.get(key)
+
+    @staticmethod
+    def summarize_key(tool_name: str, content: str) -> str:
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        if not lines:
+            return "(empty)"
+        first = lines[0][:110]
+        last = lines[-1][:90] if len(lines) > 1 else ""
+        if last and last != first:
+            return f"{first} ... {last}"
+        return first
+
+
+def mask_observations_batch(
+    messages: list[dict[str, Any]],
+    store: ObservationStore,
+    keep_recent_results: int = 12,
+    min_chars: int = OBS_MASK_MIN_CHARS,
+) -> dict[str, Any]:
+    """Batch-mask resolved older verbose tool outputs while shielding errors during active debugging."""
+    if len(messages) <= 4:
+        return {"masked": 0, "freed_chars": 0, "freed_est_tok": 0, "debug_shield": False}
+
+    # Map tool_call_id -> tool name for selective exemption (e.g. manage_facts).
+    id_to_tool: dict[str, str] = {}
+    tool_indices: list[int] = []
+    for idx, m in enumerate(messages):
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                tid = str(tc.get("id") or "")
+                fn = str((tc.get("function") or {}).get("name") or "")
+                if tid:
+                    id_to_tool[tid] = fn
+        elif role == "tool":
+            tool_indices.append(idx)
+
+    # Gotcha #4: suspend masking error outputs if any error appeared in the last 3 tool turns.
+    debug_shield = any(
+        looks_like_error_output(str(messages[i].get("content") or ""))
+        for i in tool_indices[-3:]
+    )
+
+    protected_start = max(2, len(messages) - max(4, keep_recent_results))
+    masked = 0
+    freed_chars = 0
+    for i in range(2, protected_start):
+        msg = messages[i]
+        if msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) < min_chars:
+            continue
+        if content.startswith("[Obs:"):
+            continue
+        tname = id_to_tool.get(str(msg.get("tool_call_id") or ""), "tool")
+        if tname == "manage_facts":
+            continue
+        if debug_shield and looks_like_error_output(content):
+            continue
+
+        ref_id = store.store(content)
+        key = store.summarize_key(tname, content)
+        stub = (
+            f"[Obs:{ref_id} elided ({len(content)} chars, tool={tname}). "
+            f"Key: {key} | Retrieve full output via read_file(path='obs://{ref_id}')]"
+        )
+        if len(stub) < len(content):
+            freed_chars += len(content) - len(stub)
+            msg["content"] = stub
+            masked += 1
+
+    return {
+        "masked": masked,
+        "freed_chars": freed_chars,
+        "freed_est_tok": freed_chars // 4,
+        "debug_shield": debug_shield,
+    }

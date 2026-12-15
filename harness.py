@@ -33,7 +33,13 @@ else:
     import httpx as _httpx  # type: ignore
 
 from tools import exec_output, exec_succeeded
-from tools.ledger import MANAGE_FACTS_LIST_SCHEMA, MANAGE_FACTS_SCHEMA, FactLedger
+from tools.ledger import (
+    MANAGE_FACTS_LIST_SCHEMA,
+    MANAGE_FACTS_SCHEMA,
+    FactLedger,
+    ObservationStore,
+    mask_observations_batch,
+)
 from tools.manifest import build_workspace_manifest
 from tools.pe_gate import (
     PE_SYSTEM_PROMPT,
@@ -139,7 +145,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 text file, Office deliverable (.docx/.xlsx/.xlsm/.pptx), or directory listing inside the task container.",
+            "description": "Read a UTF-8 text file, Office deliverable (.docx/.xlsx/.xlsm/.pptx), directory listing, or masked `obs://<id>` output inside the task container.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -251,6 +257,7 @@ class HarnessConfig:
     max_images: int
     finish_margin_sec: int
     pe_cutoff_sec: int
+    enable_obs_mask: bool = True
 
     @classmethod
     def from_env(cls) -> HarnessConfig:
@@ -282,13 +289,14 @@ class HarnessConfig:
             max_images=_env_int("PLE_MAX_IMAGES", DEFAULT_MAX_IMAGES, lo=0),
             finish_margin_sec=_env_int("PLE_FINISH_MARGIN_SEC", DEFAULT_FINISH_MARGIN_SEC, lo=5),
             pe_cutoff_sec=_env_int("PLE_PE_CUTOFF_SEC", DEFAULT_PE_CUTOFF_SEC, lo=30),
+            enable_obs_mask=_env_flag("PLE_ENABLE_OBS_MASK", "1") not in ("0", "false", "off", "no"),
         )
 
     def flags_slug(self) -> str:
         return (
             f"m={int(self.enable_manifest)},l={int(self.enable_ledger)},"
             f"v={int(self.enable_vision)},s={int(self.enable_sandbox)},"
-            f"pe={self.enable_pe_mode},c={int(self.enable_cache)}"
+            f"pe={self.enable_pe_mode},c={int(self.enable_cache)},om={int(self.enable_obs_mask)}"
         )
 
 
@@ -681,6 +689,36 @@ def find_safe_compact_cut(messages: list[dict[str, Any]], keep_recent: int = DEF
     return max(2, target)
 
 
+def format_dropped_for_summary(dropped: list[dict[str, Any]], max_chars: int = 48_000) -> str:
+    """Render dropped messages densely without JSON syntax, base64 URLs, or stale thinking dumps."""
+    lines: list[str] = []
+    for m in dropped:
+        role = str(m.get("role") or "unknown").upper()
+        content = m.get("content")
+        body_parts: list[str] = []
+        if isinstance(content, str):
+            body_parts.append(content)
+        elif isinstance(content, list):
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                if p.get("type") == "text":
+                    body_parts.append(str(p.get("text") or ""))
+                elif p.get("type") == "image_url":
+                    body_parts.append("[image]")
+        tcs = m.get("tool_calls") or []
+        if tcs:
+            calls_s = ", ".join(
+                f"{(tc.get('function') or {}).get('name', '?')}({str((tc.get('function') or {}).get('arguments', ''))[:160]})"
+                for tc in tcs
+            )
+            body_parts.append(f"CALLS: {calls_s}")
+        joined = " ".join(s.strip() for s in body_parts if s and s.strip())
+        if joined:
+            lines.append(f"[{role}] {clip(joined, 3000)}")
+    return clip("\n".join(lines), max_chars)
+
+
 class MCPHub:
     """Connects to task MCP servers and serves direct tools or `mcp_find`/`mcp_call`."""
 
@@ -724,6 +762,7 @@ class MCPHub:
                 all_prefixed.append(schema)
             self.schemas_by_server[name] = srv_list
 
+        all_prefixed.sort(key=lambda t: str((t.get("function") or {}).get("name") or ""))
         serialized_len = len(json.dumps(all_prefixed)) if all_prefixed else 0
         if all_prefixed and (len(all_prefixed) + 12 > MAX_TOOLS or serialized_len > DIRECT_MCP_CHARS):
             self.direct_mode = False
@@ -822,10 +861,13 @@ class EngineeringAgent:
             self._owns_client = True
 
         self.ledger = FactLedger() if cfg.enable_ledger else None
+        self.obs_store = ObservationStore()
         self.mcp = MCPHub(session)
         self.baseline_snapshot: dict[str, dict[str, int]] = {}
         self.manifest_text = ""
         self.compact_at_tokens = default_compact_at(cfg.model)
+        self.mask_at_tokens = max(20_000, int(self.compact_at_tokens * 0.70))
+        self.next_mask_est = self.mask_at_tokens
         self.max_tokens_cap: int | None = None
         self.effort_override: str | None = "DEFAULT"
         self.use_legacy_max_tokens = False
@@ -1084,7 +1126,7 @@ class EngineeringAgent:
             if usable is None or usable > 20.0:
                 sum_msgs = [
                     {"role": "system", "content": SUMMARY_PROMPT},
-                    {"role": "user", "content": clip(json.dumps(dropped, default=str), 48_000)},
+                    {"role": "user", "content": format_dropped_for_summary(dropped, max_chars=48_000)},
                 ]
                 sum_reply = await self.complete(sum_msgs, tools=None, role_label="compact", update_final=False)
                 summary_text = (sum_reply.content or "").strip()
@@ -1097,11 +1139,16 @@ class EngineeringAgent:
         parts = ["<compacted_context>", summary_text or "[Prior turns compacted]"]
         if ledger_block:
             parts.append(ledger_block)
+        parts.append(
+            "[Post-Compaction Grounding Check] Re-verify critical paths, deliverables, and "
+            "constraints on disk against the prompt before relying on summarized claims."
+        )
         parts.append("</compacted_context>")
         bridge_msg = {"role": "user", "content": "\n\n".join(parts)}
         messages[:] = [*head, bridge_msg, *tail]
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
+        self.next_mask_est = self.mask_at_tokens
         return True
 
     async def run_tool(
@@ -1132,6 +1179,18 @@ class EngineeringAgent:
             path = str(args.get("path") or "").strip()
             offset = max(1, int(args.get("offset") or 1))
             limit = max(1, min(1000, int(args.get("limit") or 250)))
+            if path.startswith("obs://"):
+                stored = self.obs_store.retrieve(path)
+                if stored is None:
+                    return json.dumps({"ok": False, "error": f"masked observation not found or evicted: {path}"}), None
+                obs_lines = stored.splitlines()
+                sliced_obs = obs_lines[offset - 1 : offset - 1 + limit]
+                end_obs = offset + len(sliced_obs) - 1 if sliced_obs else offset - 1
+                numbered_obs = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sliced_obs))
+                return clip(
+                    f"[{path}] Showing lines {offset}-{end_obs} of {len(obs_lines)}:\n{numbered_obs}",
+                    self.cfg.tool_result_chars,
+                ), None
             ext = os.path.splitext(path)[1].lower()
             if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
                 return json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."}), None
@@ -1453,6 +1512,22 @@ class EngineeringAgent:
                         ),
                     })
 
+                if self.cfg.enable_obs_mask:
+                    est_tok = self.current_context_tokens(messages)
+                    if est_tok >= self.next_mask_est:
+                        mres = mask_observations_batch(
+                            messages,
+                            self.obs_store,
+                            keep_recent_results=self.cfg.keep_recent_results,
+                        )
+                        if mres["masked"] > 0:
+                            self.last_real_tokens = 0
+                            self.last_real_msg_idx = 0
+                            self.next_mask_est = self.mask_at_tokens
+                            await emit_telem(self.session, "obs_mask", **mres)
+                        else:
+                            self.next_mask_est = est_tok + 12_000
+
                 await self.compact(messages, force=False)
                 tools = self.worker_tools()
 
@@ -1495,10 +1570,18 @@ class EngineeringAgent:
                             content_arr.append({"type": "text", "text": im.label})
                             content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
                         messages.append({"role": "user", "content": content_arr})
-                        # Only hard-cap mid-turn at 2x max_images so prefix cache isn't busted on every new image;
-                        # compact() trims cleanly down to max_images at compaction boundaries.
+                        # Hysteresis batch pruning: allow up to 3x max_images before batch-evicting down
+                        # to max_images, avoiding per-turn KV prefix invalidation on consecutive views.
                         if self.cfg.max_images > 0:
-                            prune_old_images(messages, max_images=max(6, self.cfg.max_images * 2))
+                            live_imgs = sum(
+                                1
+                                for m in messages
+                                if isinstance(m.get("content"), list)
+                                for p in m["content"]
+                                if isinstance(p, dict) and p.get("type") == "image_url"
+                            )
+                            if live_imgs > max(9, self.cfg.max_images * 3):
+                                prune_old_images(messages, max_images=self.cfg.max_images)
                         else:
                             prune_old_images(messages, max_images=0)
                     continue
