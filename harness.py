@@ -19,6 +19,7 @@ import dataclasses
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -31,6 +32,7 @@ if any("httpx2" in getattr(b, "__module__", "") for b in openai.DefaultAsyncHttp
 else:
     import httpx as _httpx  # type: ignore
 
+from tools import exec_output, exec_succeeded
 from tools.ledger import MANAGE_FACTS_LIST_SCHEMA, MANAGE_FACTS_SCHEMA, FactLedger
 from tools.manifest import build_workspace_manifest
 from tools.pe_gate import (
@@ -94,6 +96,8 @@ SYSTEM_PROMPT = (
     "(Structural, Civil, Electrical, Mechanical).\n"
     "Workflow discipline:\n"
     "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings. "
+    "Read ALL relevant source categories shown in the index (procedures, criteria, correspondence/emails, schedules, "
+    "CAD/IFC, and PDFs via `view_pdf`/`pdftotext`) before finalizing — never stop after reading only a narrow subset. "
     "Always write deliverables inside the authoritative task `workdir` (or the exact path stated in the prompt), "
     "never a parent folder above `workdir`.\n"
     "2. Read specs, schedules, emails, and drawings systematically. On PDF sheets or images, call `view_pdf` / "
@@ -135,7 +139,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 text file or Office deliverable (.docx/.xlsx/.xlsm/.pptx) inside the task container.",
+            "description": "Read a UTF-8 text file, Office deliverable (.docx/.xlsx/.xlsm/.pptx), or directory listing inside the task container.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -820,6 +824,7 @@ class EngineeringAgent:
         self.ledger = FactLedger() if cfg.enable_ledger else None
         self.mcp = MCPHub(session)
         self.baseline_snapshot: dict[str, dict[str, int]] = {}
+        self.manifest_text = ""
         self.compact_at_tokens = default_compact_at(cfg.model)
         self.max_tokens_cap: int | None = None
         self.effort_override: str | None = "DEFAULT"
@@ -1132,6 +1137,8 @@ class EngineeringAgent:
                 return json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."}), None
             if ext == ".pdf":
                 return json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."}), None
+            if path in (".", "./", "..") or path.endswith("/"):
+                return await self._list_dir_readonly(path), None
             try:
                 raw = await self.session.read_file(path)
                 ok_read, formatted = extract_readable_file(raw, path, offset=offset, limit=limit)
@@ -1139,6 +1146,8 @@ class EngineeringAgent:
                     return formatted, None
                 return clip(formatted, self.cfg.tool_result_chars), None
             except Exception as exc:
+                if isinstance(exc, IsADirectoryError) or "directory" in str(exc).lower():
+                    return await self._list_dir_readonly(path), None
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
 
         if name == "write_file":
@@ -1244,6 +1253,31 @@ class EngineeringAgent:
             return clip(json.dumps(data), self.cfg.tool_result_chars), pending
         return clip(raw_json, self.cfg.tool_result_chars), None
 
+    async def _list_dir_readonly(self, path: str) -> str:
+        """Return compact JSON directory listing safely (usable in read-only PE audit too)."""
+        script = (
+            "import json, os, sys\n"
+            "p = sys.argv[1]\n"
+            "if not os.path.isdir(p):\n"
+            "    print(json.dumps({'ok': False, 'error': f'not a directory: {p}'}))\n"
+            "    sys.exit(0)\n"
+            "entries = []\n"
+            "for nm in sorted(os.listdir(p))[:200]:\n"
+            "    fp = os.path.join(p, nm)\n"
+            "    if os.path.isdir(fp): entries.append(nm + '/')\n"
+            "    else:\n"
+            "        try: entries.append(f'{nm} ({os.path.getsize(fp)} B)')\n"
+            "        except OSError: entries.append(nm)\n"
+            "print(json.dumps({'ok': True, 'dir': p, 'count': len(entries), 'entries': entries}))\n"
+        )
+        res = await self.session.exec(
+            f"python3 -c {shlex.quote(script)} {shlex.quote(path or '.')}",
+            timeout_sec=min(15, self.exec_timeout(15)),
+        )
+        if not exec_succeeded(res):
+            return json.dumps({"ok": False, "error": (exec_output(res) or f"ls failed: {path}")[:300]})
+        return clip(exec_output(res).strip(), self.cfg.tool_result_chars)
+
     async def _run_layer2_pe_review(
         self,
         task_instruction: str,
@@ -1252,12 +1286,15 @@ class EngineeringAgent:
     ) -> tuple[bool, list[str]]:
         """Execute bounded, fresh-context, read-only Layer 2 PE Audit."""
         ledger_dump = self.ledger.render_compact(max_chars=3500) if self.ledger else "(none)"
+        manifest_excerpt = (self.manifest_text[:3500] + "\n...[truncated]") if len(self.manifest_text) > 3500 else (self.manifest_text or "(none)")
         brief = (
             f"## Original Engineering Task\n{task_instruction}\n\n"
+            f"## Workspace Index (Verify key source PDFs/specs were not skipped)\n{manifest_excerpt}\n\n"
             f"## Newly Created / Modified Files\n{json.dumps(changed_paths, indent=2)}\n\n"
             f"{ledger_dump}\n\n"
             f"## Worker Claimed Final Summary\n{worker_summary}\n\n"
-            "Inspect actual files on disk and return `PASS` or `FAIL:` with concrete actionable fixes."
+            "Spot-check source inputs vs actual deliverables on disk (`read_file` works on directories too), "
+            "and return `PASS` or `FAIL:` with concrete actionable fixes."
         )
         pe_msgs: list[dict[str, Any]] = [
             {"role": "system", "content": PE_SYSTEM_PROMPT},
@@ -1354,6 +1391,7 @@ class EngineeringAgent:
         if self.cfg.enable_manifest:
             mtmo = self.exec_timeout(90)
             manifest_text, self.baseline_snapshot, mstats = await build_workspace_manifest(self.session, timeout_sec=mtmo)
+            self.manifest_text = manifest_text
             if mstats.get("ok"):
                 await emit_telem(
                     self.session,

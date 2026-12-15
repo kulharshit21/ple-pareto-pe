@@ -79,6 +79,8 @@ class _MockSession:
 
     async def read_file(self, path: str) -> bytes:
         target = self._resolve(path)
+        if target.is_dir():
+            raise IsADirectoryError(f"could not read {path}: is a directory")
         return target.read_bytes()
 
     async def write_file(self, path: str, data: bytes | str, append: bool = False) -> int:
@@ -412,6 +414,26 @@ class TestToolsAndGates(unittest.TestCase):
                 raw_zip.write_bytes(b"PK\x03\x04abcdefg")
                 ro_bin, _ = await agent2.run_tool("read_file", json.dumps({"path": str(raw_zip)}), readonly_mode=True)
                 self.assertFalse(json.loads(ro_bin)["ok"])
+
+                # Test read_file directory listing inside read-only PE mode
+                ro_dir, _ = await agent2.run_tool("read_file", json.dumps({"path": str(td)}), readonly_mode=True)
+                dir_info = json.loads(ro_dir)
+                self.assertTrue(dir_info["ok"], dir_info)
+                self.assertTrue(any("memo.docx" in e for e in dir_info["entries"]))
+
+                # Test _run_layer2_pe_review includes Workspace Index excerpt
+                captured_pe_prompts: list[str] = []
+
+                class _PromptCapturePE(harness.EngineeringAgent):
+                    async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
+                        captured_pe_prompts.append(str(messages[-1]["content"]))
+                        return harness.LLMReply(content="PASS\nChecked all inputs.")
+
+                cap_agent = _PromptCapturePE(sess, pe_cfg, client=object())  # type: ignore[arg-type]
+                cap_agent.manifest_text = "<workspace_index>\n  project/spec.pdf\n</workspace_index>"
+                cap_ok, _ = await cap_agent._run_layer2_pe_review("Check spec", [str(docx_p)], "Done.")
+                self.assertTrue(cap_ok)
+                self.assertIn("project/spec.pdf", captured_pe_prompts[0])
 
                 # Test MCPHub.find_tools directly via mcp_find
                 agent2.mcp.schemas_by_server["eng_app_v2"] = [{
