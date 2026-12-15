@@ -12,6 +12,8 @@ from typing import Any
 
 import taskbridge
 
+from tools import exec_output, exec_succeeded, parse_last_json
+
 MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_DIM = 2048
 MAX_READ_FILE_BYTES = 8_500_000
@@ -382,10 +384,18 @@ async def inspect_image_tool(
         f"python3 -c 'import os,sys; p=sys.argv[1]; print(os.path.getsize(p) if os.path.isfile(p) else -1)' {shlex.quote(path)}",
         timeout_sec=min(15, timeout_sec),
     )
-    try:
-        file_size = int((sz_res.get("stdout") or "-1").strip().splitlines()[-1])
-    except ValueError:
-        file_size = -1
+    if not exec_succeeded(sz_res):
+        return json.dumps({"ok": False, "error": (exec_output(sz_res) or f"stat failed for {path}")[:400]}), None
+    file_size = -1
+    for ln in reversed(exec_output(sz_res).splitlines()):
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            file_size = int(s)
+            break
+        except ValueError:
+            continue
     if file_size < 0:
         return json.dumps({"ok": False, "error": f"file not found: {path}"}), None
 
@@ -400,8 +410,9 @@ async def inspect_image_tool(
                 + "\n__PLE_IMG_EOF__\n"
             )
             r = await session.exec(cmd, timeout_sec=timeout_sec)
-            last = (r.get("stdout") or "{}").strip().splitlines()[-1]
-            info = json.loads(last)
+            if not exec_succeeded(r):
+                return json.dumps({"ok": False, "error": (exec_output(r) or "task image shrink failed")[:400]}), None
+            info = parse_last_json(exec_output(r), dict)
             if not info.get("ok"):
                 return json.dumps({"ok": False, "error": info.get("error", "task image shrink failed")}), None
             raw = await session.read_file(tmp_png)
@@ -455,11 +466,10 @@ async def inspect_pdf_tool(
             + "\n__PLE_PDF_EOF__\n"
         )
         res = await session.exec(cmd, timeout_sec=timeout_sec)
-        if not res.get("ok") or res.get("exit_code", 1) != 0:
-            err = (res.get("stderr") or res.get("error") or res.get("stdout") or "pdf exec failed")[:400]
+        if not exec_succeeded(res):
+            err = (exec_output(res) or ("pdf exec timed out" if res.get("timed_out") else "pdf exec failed"))[:400]
             return json.dumps({"ok": False, "error": err}), None
-        stdout = (res.get("stdout") or "{}").strip()
-        info = json.loads(stdout.splitlines()[-1])
+        info = parse_last_json(exec_output(res), dict)
         if not info.get("ok"):
             return json.dumps(info), None
 

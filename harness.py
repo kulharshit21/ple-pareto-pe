@@ -59,7 +59,7 @@ DEFAULT_KEEP_RECENT_RESULTS = 12
 DEFAULT_MAX_IMAGES = 3
 DEFAULT_FINISH_MARGIN_SEC = 180
 DEFAULT_PE_CUTOFF_SEC = 600
-DEFAULT_PE_MAX_TURNS = 8
+DEFAULT_PE_MAX_TURNS = 10
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 
@@ -1284,6 +1284,31 @@ class EngineeringAgent:
                 pe_msgs.append({"role": "user", "content": content_arr})
                 prune_old_images(pe_msgs, max_images=self.cfg.max_images)
 
+        # Force an explicit text-only verdict if tool budget exhausted mid-tool-loop.
+        usable = self.usable_time_left()
+        if usable is None or usable > 30.0:
+            pe_msgs.append({
+                "role": "user",
+                "content": (
+                    "Audit tool budget reached. Based strictly on the evidence already inspected, "
+                    "output your final verdict NOW starting with `PASS` or `FAIL:` followed by "
+                    "concrete actionable issues."
+                ),
+            })
+            final_reply = await self.complete(pe_msgs, tools=None, role_label="pe", update_final=False)
+            self.turns += 1
+            await emit_telem(
+                self.session,
+                "turn",
+                idx=self.turns,
+                role="pe",
+                prompt_tok=final_reply.input_tokens,
+                comp_tok=final_reply.output_tokens,
+                cached_tok=final_reply.cache_read_tokens,
+                tools="none",
+            )
+            return parse_pe_verdict(final_reply.content)
+
         return True, []
 
     async def solve(self) -> str:
@@ -1300,7 +1325,9 @@ class EngineeringAgent:
         # Pillar 4: Stage task-side eng_helpers.py
         if self.cfg.enable_sandbox:
             try:
-                await stage_eng_helpers(self.session)
+                staged = await stage_eng_helpers(self.session)
+                if not staged:
+                    await self.session.log("eng_helpers stage returned False")
             except (taskbridge.Cancelled, asyncio.CancelledError):
                 raise
             except Exception as exc:

@@ -20,7 +20,7 @@ HARNESS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HARNESS_ROOT))
 
 import harness  # noqa: E402
-from tools import ledger, manifest, pe_gate, sandbox, vision  # noqa: E402
+from tools import exec_output, exec_succeeded, ledger, manifest, parse_last_json, pe_gate, sandbox, vision  # noqa: E402
 
 
 class _MockSession:
@@ -51,13 +51,13 @@ class _MockSession:
         adapted = adapted.replace("/tmp/_ple_view_pdf.png", str(self.tmp_dir / "_tmp__ple_view_pdf.png"))
         if "mkdir -p /tmp/_ple_runtime" in adapted:
             (self.tmp_dir / "_runtime").mkdir(exist_ok=True)
-            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            return {"exit_code": 0, "output": "", "truncated": False, "timed_out": False}
         if "rm -f " in adapted:
             for tok in shlex.split(adapted)[2:]:
                 p = self._resolve(tok)
                 if p.exists():
                     p.unlink()
-            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            return {"exit_code": 0, "output": "", "truncated": False, "timed_out": False}
         if "<<" in adapted:
             first, rest = adapted.split("\n", 1)
             marker = first.split("<<")[1].strip().strip("'\"")
@@ -65,14 +65,17 @@ class _MockSession:
             tokens = shlex.split(first.split("<<")[0])
             script_args = tokens[2:] if len(tokens) > 2 else []
             proc = subprocess.run([sys.executable, "-c", body, *script_args], cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
-            return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+            combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+            return {"exit_code": proc.returncode, "output": combined, "truncated": False, "timed_out": False}
         tokens = shlex.split(adapted)
         if tokens and tokens[0] in ("python", "python3"):
             tokens[0] = sys.executable
             proc = subprocess.run(tokens, cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
-            return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+            combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+            return {"exit_code": proc.returncode, "output": combined, "truncated": False, "timed_out": False}
         proc = subprocess.run(adapted, shell=True, cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
-        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+        return {"exit_code": proc.returncode, "output": combined, "truncated": False, "timed_out": False}
 
     async def read_file(self, path: str) -> bytes:
         target = self._resolve(path)
@@ -332,6 +335,56 @@ class TestToolsAndGates(unittest.TestCase):
                 txt_mcp, img_mcp = await agent2.run_tool("mcp_eng_app_v2__get__drawing_info", "{}")
                 self.assertIn("called:get__drawing_info", txt_mcp)
                 self.assertIsNotNone(img_mcp)
+
+                # Test build_workspace_manifest and stage_eng_helpers under real taskbridge exec schema
+                staged = await sandbox.stage_eng_helpers(sess)
+                self.assertTrue(staged)
+                self.assertTrue((Path(td) / "_tmp_eng_helpers.py").exists())
+                summary, _snap, mstats = await manifest.build_workspace_manifest(sess)
+                self.assertTrue(mstats["ok"], mstats)
+                self.assertGreaterEqual(mstats["files"], 1)
+                self.assertIn("deliverable.xlsx", summary)
+                self.assertTrue(exec_succeeded({"exit_code": 0, "output": "ok", "truncated": False, "timed_out": False}))
+                self.assertFalse(exec_succeeded({"exit_code": 0, "output": "", "truncated": True, "timed_out": True}))
+                self.assertEqual(
+                    parse_last_json("warn 1\n{\"ok\": true, \"n\": 7}\nEOF marker not found\n", dict)["n"],
+                    7,
+                )
+
+                # Test Layer 2 PE audit forces explicit verdict when pe_max_turns exhausts on tool calls
+                calls: list[list[dict] | None] = []
+
+                class _ExhaustingPEAgent(harness.EngineeringAgent):
+                    async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
+                        calls.append(tools)
+                        if tools is not None:
+                            return harness.LLMReply(
+                                content="",
+                                tool_calls=[{
+                                    "id": f"tc_{len(calls)}",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": '{"path":"deliverable.xlsx"}'},
+                                }],
+                            )
+                        return harness.LLMReply(content="FAIL:\n1. Deliverable workbook contains #DIV/0! error.")
+
+                pe_cfg = harness.HarnessConfig(
+                    model="google-cloud/gemini-4-neon",
+                    base_url="http://mock/v1", api_key="k",
+                    enable_manifest=True, enable_ledger=True, enable_vision=True,
+                    enable_sandbox=False, enable_pe_mode="1", enable_cache=True,
+                    max_pe_reviews=1, max_l1_retries=2, pe_max_turns=2,
+                    tool_result_chars=30000, keep_recent_results=12, max_images=3,
+                    finish_margin_sec=180, pe_cutoff_sec=600,
+                )
+                pe_agent = _ExhaustingPEAgent(sess, pe_cfg, client=object())  # type: ignore[arg-type]
+                pe_ok, pe_issues = await pe_agent._run_layer2_pe_review("Check workbook", [str(bad_xlsx)], "Done.")
+                self.assertEqual(len(calls), 3)
+                self.assertIsNotNone(calls[0])
+                self.assertIsNotNone(calls[1])
+                self.assertIsNone(calls[2])
+                self.assertFalse(pe_ok)
+                self.assertTrue(any("#DIV/0!" in it for it in pe_issues))
 
         asyncio.run(_run())
 

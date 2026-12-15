@@ -9,6 +9,7 @@ from typing import Any
 
 import taskbridge
 
+from tools import exec_output, exec_succeeded, parse_last_json
 from tools.ledger import FactLedger
 from tools.manifest import diff_snapshot
 
@@ -175,10 +176,10 @@ async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -
     """Capture workspace path -> {size, mtime_ns} snapshot in task container."""
     cmd = "python3 - <<'__PLE_SNAP_EOF__'\n" + _SNAPSHOT_ONLY_SCRIPT + "\n__PLE_SNAP_EOF__\n"
     res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
-    if not res.get("ok") or res.get("exit_code", 1) != 0:
+    if not exec_succeeded(res):
         return {}
     try:
-        return json.loads((res.get("stdout") or "{}").strip().splitlines()[-1])
+        return parse_last_json(exec_output(res), dict)
     except Exception:
         return {}
 
@@ -204,10 +205,10 @@ async def backup_deliverables(session: taskbridge.Session, paths: list[str], tim
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(valid))}"
     res = await session.exec(cmd, timeout_sec=timeout_sec)
-    if not res.get("ok"):
+    if not exec_succeeded(res):
         return []
     try:
-        return json.loads((res.get("stdout") or "[]").strip().splitlines()[-1])
+        return parse_last_json(exec_output(res), list)
     except Exception:
         return []
 
@@ -231,10 +232,10 @@ async def restore_zero_byte_deliverables(session: taskbridge.Session, timeout_se
         "print(json.dumps(restored))\n"
     )
     res = await session.exec(f"python3 -c {shlex.quote(script)}", timeout_sec=timeout_sec)
-    if not res.get("ok"):
+    if not exec_succeeded(res):
         return []
     try:
-        return json.loads((res.get("stdout") or "[]").strip().splitlines()[-1])
+        return parse_last_json(exec_output(res), list)
     except Exception:
         return []
 
@@ -264,9 +265,9 @@ async def run_layer1_audit(
             + "\n__PLE_L1_EOF__\n"
         )
         res = await session.exec(cmd, timeout_sec=timeout_sec)
-        if res.get("ok") and res.get("exit_code", 1) == 0:
+        if exec_succeeded(res):
             try:
-                parsed = json.loads((res.get("stdout") or "{}").strip().splitlines()[-1])
+                parsed = parse_last_json(exec_output(res), dict)
                 issues.extend(parsed.get("issues") or [])
             except Exception as exc:
                 issues.append(f"L1 audit parse warning: {exc}")

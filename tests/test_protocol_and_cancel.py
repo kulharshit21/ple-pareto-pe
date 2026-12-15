@@ -183,8 +183,9 @@ class TestProtocolAndCancel(unittest.TestCase):
                                 "id": msg["id"],
                                 "ok": True,
                                 "exit_code": 0,
-                                "stdout": out,
-                                "stderr": "",
+                                "output": out,
+                                "truncated": False,
+                                "timed_out": False,
                             }))
                         elif mtype in ("done", "error"):
                             done_msg = msg

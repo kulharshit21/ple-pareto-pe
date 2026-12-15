@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import taskbridge
 
+from tools import exec_succeeded
+
 ENG_HELPERS_PATH = "/tmp/_ple_runtime/eng_helpers.py"
 
 ENG_HELPERS_SOURCE = r'''"""Task-side engineering calculation, unit conversion, and deliverable audit helpers."""
@@ -312,7 +314,7 @@ SANDBOX_PROMPT_NOTE = (
 async def stage_eng_helpers(session: taskbridge.Session) -> bool:
     """Stage eng_helpers.py cleanly in task container scratch."""
     res = await session.exec("mkdir -p /tmp/_ple_runtime", timeout_sec=15)
-    if not res.get("ok"):
+    if not exec_succeeded(res):
         return False
     await session.write_file(ENG_HELPERS_PATH, ENG_HELPERS_SOURCE)
     return True

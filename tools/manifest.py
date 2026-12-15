@@ -9,6 +9,8 @@ from typing import Any
 
 import taskbridge
 
+from tools import exec_output, exec_succeeded, parse_last_json
+
 MAX_MANIFEST_CHARS = 14_000
 MAX_SCAN_ENTRIES = 2000
 SKIP_DIRS = frozenset({
@@ -281,14 +283,11 @@ async def build_workspace_manifest(
     """Run stdlib workspace scan inside the task container and return summary, snapshot, stats."""
     cmd = "python3 - <<'__PLE_MANIFEST_EOF__'\n" + TASK_PROBE_SCRIPT + "\n__PLE_MANIFEST_EOF__\n"
     res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
-    if not res.get("ok") or res.get("exit_code", 1) != 0:
-        err = (res.get("stderr") or res.get("error") or res.get("stdout") or "manifest failed")[:400]
+    if not exec_succeeded(res):
+        err = (exec_output(res) or ("manifest timed out" if res.get("timed_out") else "manifest failed"))[:400]
         return "", {}, {"ok": False, "error": err}
-    stdout = (res.get("stdout") or "").strip()
     try:
-        # Handle optional leading noise by parsing the last JSON object line.
-        last_line = stdout.splitlines()[-1] if stdout else "{}"
-        parsed = json.loads(last_line)
+        parsed = parse_last_json(exec_output(res), dict)
     except Exception as exc:
         return "", {}, {"ok": False, "error": f"json parse error: {exc}"}
 
