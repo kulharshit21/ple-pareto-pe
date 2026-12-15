@@ -18,18 +18,33 @@ t0 = time.monotonic()
 skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "_ple_runtime", "_ple_backup"}
 os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
 roots = []
-seen = set()
-for r in (os.getcwd(), "/app", "/filesystem"):
+seen_inodes = set()
+seen_dirs = set()
+for r in (os.getcwd(), "/filesystem", "/app"):
     if os.path.isdir(r):
         rp = os.path.realpath(r)
         if rp in os_roots:
             continue
-        if rp not in seen:
-            seen.add(rp)
+        try:
+            st_r = os.stat(r)
+            k = (st_r.st_dev, st_r.st_ino) if st_r.st_ino else rp
+        except OSError:
+            k = rp
+        if k not in seen_inodes:
+            seen_inodes.add(k)
             roots.append(r)
 snap = {}
 for root in roots:
     for dp, dns, fns in os.walk(root):
+        try:
+            st_d = os.stat(dp)
+            dk = (st_d.st_dev, st_d.st_ino) if st_d.st_ino else os.path.realpath(dp)
+            if dk in seen_dirs:
+                dns[:] = []
+                continue
+            seen_dirs.add(dk)
+        except OSError:
+            pass
         dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
         if time.monotonic() - t0 > 10.0 or len(snap) >= 3000:
             break

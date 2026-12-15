@@ -37,20 +37,25 @@ skip_dirs = {
     "dist", ".pytest_cache", ".mypy_cache", ".cache", "_ple_runtime", "_ple_backup",
 }
 os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
-roots_raw = ["/filesystem", os.getcwd(), "/app"]
+roots_raw = [os.getcwd(), "/filesystem", "/app"]
 flag_re = re.compile(
     r"(?i)(?:^|[^a-z0-9])(rev(?:ision)?|addend(?:um|a)?|draft|void|superseded|final|ifc|as[-_]?built)(?:[^a-z0-9]|$)"
 )
 eng_exts = {".pdf", ".xlsx", ".xlsm", ".csv", ".docx", ".doc", ".ifc", ".dxf", ".dwg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".eml", ".md", ".txt", ".json"}
 roots = []
-seen_real = set()
+seen_root_inodes = set()
 for r in roots_raw:
     if os.path.isdir(r):
         rp = os.path.realpath(r)
         if rp in os_roots:
             continue
-        if rp not in seen_real:
-            seen_real.add(rp)
+        try:
+            st_r = os.stat(r)
+            ino_key = (st_r.st_dev, st_r.st_ino) if st_r.st_ino else rp
+        except OSError:
+            ino_key = rp
+        if ino_key not in seen_root_inodes:
+            seen_root_inodes.add(ino_key)
             roots.append(r)
 
 entries = []
@@ -58,6 +63,8 @@ snapshot = {}
 ext_counts = {}
 warnings = []
 inspected_count = 0
+seen_file_inodes = set()
+seen_dir_inodes = set()
 truncated_walk = False
 
 def inspect_file(path, size, ext):
@@ -127,6 +134,15 @@ def inspect_file(path, size, ext):
 
 for root in roots:
     for dirpath, dirnames, filenames in os.walk(root):
+        try:
+            st_d = os.stat(dirpath)
+            d_key = (st_d.st_dev, st_d.st_ino) if st_d.st_ino else os.path.realpath(dirpath)
+            if d_key in seen_dir_inodes:
+                dirnames[:] = []
+                continue
+            seen_dir_inodes.add(d_key)
+        except OSError:
+            pass
         dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
         if time.monotonic() - t0 > max_seconds or len(entries) >= max_entries:
             truncated_walk = True
@@ -137,6 +153,10 @@ for root in roots:
             full = os.path.join(dirpath, fn)
             try:
                 st = os.lstat(full)
+                ino_k = (st.st_dev, st.st_ino) if st.st_ino else full
+                if ino_k in seen_file_inodes:
+                    continue
+                seen_file_inodes.add(ino_k)
                 size = int(st.st_size)
                 mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
             except OSError:
