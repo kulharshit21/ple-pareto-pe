@@ -23,9 +23,13 @@ import sys
 import time
 from typing import Any
 
-import httpx
 import openai
 import taskbridge
+
+if any("httpx2" in getattr(b, "__module__", "") for b in openai.DefaultAsyncHttpxClient.__mro__):
+    import httpx2 as _httpx  # type: ignore
+else:
+    import httpx as _httpx  # type: ignore
 
 from tools.ledger import MANAGE_FACTS_LIST_SCHEMA, MANAGE_FACTS_SCHEMA, FactLedger
 from tools.manifest import build_workspace_manifest
@@ -630,7 +634,7 @@ def _is_retryable_llm_error(exc: Exception, status: int | None) -> bool:
             openai.APITimeoutError,
             openai.RateLimitError,
             openai.InternalServerError,
-            httpx.HTTPError,
+            _httpx.HTTPError,
             asyncio.TimeoutError,
             ConnectionError,
             OSError,
@@ -769,10 +773,10 @@ class EngineeringAgent:
             self.client = client
             self._owns_client = False
         else:
-            http_client = httpx.AsyncClient(
+            http_client = openai.DefaultAsyncHttpxClient(
                 trust_env=True,
-                timeout=httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0),
-                limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=300.0),
+                timeout=_httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0),
+                limits=_httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=300.0),
             )
             self.client = openai.AsyncOpenAI(
                 base_url=cfg.base_url or None,

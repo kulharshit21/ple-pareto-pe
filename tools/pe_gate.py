@@ -16,11 +16,14 @@ _SNAPSHOT_ONLY_SCRIPT = r"""
 import json, os, time
 t0 = time.monotonic()
 skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "_ple_runtime", "_ple_backup"}
+os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
 roots = []
 seen = set()
 for r in (os.getcwd(), "/app", "/filesystem"):
     if os.path.isdir(r):
         rp = os.path.realpath(r)
+        if rp in os_roots:
+            continue
         if rp not in seen:
             seen.add(rp)
             roots.append(r)
@@ -39,7 +42,25 @@ for root in roots:
                 snap[p] = {"size": int(st.st_size), "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))}
             except OSError:
                 pass
-print(json.dumps(snap, separators=(",", ":")))
+
+base_path = "/tmp/_ple_runtime/baseline_snapshot.json"
+if os.path.isfile(base_path):
+    try:
+        base = json.load(open(base_path, "r", encoding="utf-8"))
+        changed = []
+        for p, meta in sorted(snap.items()):
+            if "/_ple_" in p or "/.apps_data/" in p or "/__pycache__/" in p:
+                continue
+            prev = base.get(p)
+            if prev is None or prev.get("size") != meta.get("size") or prev.get("mtime_ns") != meta.get("mtime_ns"):
+                changed.append(p)
+        print(json.dumps({"diff_mode": True, "changed": changed[:120]}, separators=(",", ":")))
+        raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+print(json.dumps({"diff_mode": False, "snap": snap}, separators=(",", ":")))
 """
 
 _L1_CHECK_FILES_SCRIPT = r"""
@@ -213,8 +234,12 @@ async def run_layer1_audit(
 
     Returns: `(passed, issues, changed_paths)`.
     """
-    current_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
-    changed = diff_snapshot(baseline_snapshot, current_snap)
+    raw_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
+    if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
+        changed = list(raw_snap.get("changed") or [])
+    else:
+        snap_map = raw_snap.get("snap", raw_snap) if isinstance(raw_snap, dict) else {}
+        changed = diff_snapshot(baseline_snapshot, snap_map)
     issues: list[str] = []
 
     if changed:

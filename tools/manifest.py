@@ -41,11 +41,14 @@ flag_re = re.compile(
 )
 
 roots_raw = [os.getcwd(), "/app", "/filesystem"]
+os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
 roots = []
 seen_real = set()
 for r in roots_raw:
     if os.path.isdir(r):
         rp = os.path.realpath(r)
+        if rp in os_roots:
+            continue
         if rp not in seen_real:
             seen_real.add(rp)
             roots.append(r)
@@ -161,6 +164,19 @@ tools_avail = {
     name: bool(shutil.which(name))
     for name in ("python3", "pdftoppm", "pdftotext", "pdfinfo", "soffice", "gs", "dwg2dxf")
 }
+# Persist full baseline snapshot inside task runtime dir so L1 diff never hits 100 KB exec cap.
+try:
+    os.makedirs("/tmp/_ple_runtime", exist_ok=True)
+    with open("/tmp/_ple_runtime/baseline_snapshot.json", "w", encoding="utf-8") as sf:
+        json.dump(snapshot, sf, separators=(",", ":"))
+except Exception:
+    pass
+
+# Keep stdout strictly under 60 KB (well below 100 KB evaluator exec output cap).
+flagged = [e for e in entries if e.get("flags")]
+unflagged = [e for e in entries if not e.get("flags")]
+prioritized = (flagged + unflagged)[:300]
+
 out = {
     "roots": roots,
     "total_files": len(entries),
@@ -168,11 +184,15 @@ out = {
     "ext_counts": ext_counts,
     "tools_avail": tools_avail,
     "warnings": warnings[:80],
-    "entries": entries,
-    "snapshot": snapshot,
+    "entries": prioritized,
     "ms": int((time.monotonic() - t0) * 1000),
 }
-print(json.dumps(out, separators=(",", ":")))
+payload = json.dumps(out, separators=(",", ":"))
+while len(payload) > 60_000 and len(out["entries"]) > 20:
+    out["entries"] = out["entries"][: len(out["entries"]) // 2]
+    out["truncated"] = True
+    payload = json.dumps(out, separators=(",", ":"))
+print(payload)
 """
 
 
