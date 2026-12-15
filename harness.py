@@ -90,12 +90,13 @@ SYSTEM_PROMPT = (
     "(Structural, Civil, Electrical, Mechanical).\n"
     "Workflow discipline:\n"
     "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings.\n"
-    "2. Read specs, schedules, emails, and drawings thoroughly. On PDF sheets or images, zoom into key "
-    "regions/legends/callouts using `view_pdf` / `view_image` before quoting dimensions or schedules.\n"
+    "2. Read specs, schedules, emails, and drawings thoroughly. On PDF sheets or images with schematics/details, "
+    "call `view_pdf` / `view_image` directly rather than flooding context with raw dumps; record governing values "
+    "and hard constraints via `manage_facts`.\n"
     "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
     "Python via `bash` (never guess arithmetic or convert IP/SI units mentally).\n"
-    "4. Audit generated spreadsheets (`.xlsx`/`.xlsm`), documents (`.docx`), or CAD/BIM files before finishing "
-    "(verify zero formula errors like `#REF!`/`#DIV/0!` and verify hard constraints pass).\n"
+    "4. Work iteratively toward concrete deliverables: generate/update required files early, audit generated "
+    "spreadsheets (`.xlsx`/`.xlsm`), documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
     "5. Do not leave detached `env -i` background processes running. Only report verified files, numbers, "
     "and observed command results in your final response."
 )
@@ -819,6 +820,9 @@ class EngineeringAgent:
         self.total_budget_sec = session.time_left()
         self.turns = 0
         self.t_start = time.monotonic()
+        self.last_real_tokens = 0
+        self.last_real_msg_idx = 0
+        self.wrapup_warned = False
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1028,9 +1032,17 @@ class EngineeringAgent:
         assert last_exc is not None
         raise last_exc
 
+    def current_context_tokens(self, messages: list[dict[str, Any]]) -> int:
+        """Estimate live context tokens using exact API prompt_tokens + new message deltas."""
+        heuristic = estimate_tokens(messages)
+        if self.last_real_tokens > 0 and self.last_real_msg_idx <= len(messages):
+            delta = estimate_tokens(messages[self.last_real_msg_idx :])
+            return max(heuristic, self.last_real_tokens + delta)
+        return heuristic
+
     async def compact(self, messages: list[dict[str, Any]], force: bool = False) -> bool:
         """Compact older turn history at safe tool boundaries while injecting ledger summary."""
-        est = estimate_tokens(messages)
+        est = self.current_context_tokens(messages)
         if not force and est < self.compact_at_tokens:
             return False
 
@@ -1042,6 +1054,8 @@ class EngineeringAgent:
             for m in messages[2:]:
                 if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 4000:
                     m["content"] = clip(m["content"], 4000)
+            self.last_real_tokens = 0
+            self.last_real_msg_idx = 0
             return True
 
         head = messages[:2]
@@ -1070,6 +1084,8 @@ class EngineeringAgent:
         parts.append("</compacted_context>")
         bridge_msg = {"role": "user", "content": "\n\n".join(parts)}
         messages[:] = [*head, bridge_msg, *tail]
+        self.last_real_tokens = 0
+        self.last_real_msg_idx = 0
         return True
 
     async def run_tool(
@@ -1332,6 +1348,23 @@ class EngineeringAgent:
                     end_reason = "deadline"
                     break
 
+                if (
+                    not self.wrapup_warned
+                    and usable is not None
+                    and self.total_budget_sec is not None
+                    and self.total_budget_sec >= 300
+                    and usable <= 120.0
+                ):
+                    self.wrapup_warned = True
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[TIME BUDGET WARNING] Only ~{int(usable)}s remain before wrap-up margin. "
+                            "Finalize, write/package all required deliverable files to disk immediately, "
+                            "run quick sanity checks, and conclude."
+                        ),
+                    })
+
                 await self.compact(messages, force=False)
                 tools = self.worker_tools()
 
@@ -1342,6 +1375,9 @@ class EngineeringAgent:
                     break
 
                 self.turns += 1
+                if reply.input_tokens > 0:
+                    self.last_real_tokens = reply.input_tokens + reply.output_tokens
+                    self.last_real_msg_idx = len(messages) + 1
                 await emit_telem(
                     self.session,
                     "turn",

@@ -212,7 +212,7 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(rep.tool_calls[0]["id"], "call_9")
             self.assertEqual(rep.tool_calls[0]["function"]["arguments"], '{"command":"pwd"}')
 
-            # Compact preserves ledger dump
+            # Compact preserves ledger dump & honors exact last_real_tokens tracker
             long_msgs = list(msgs) + [
                 {"role": "assistant", "content": "turn1"},
                 {"role": "user", "content": "u1"},
@@ -221,8 +221,12 @@ class TestLLMAndCompaction(unittest.TestCase):
                 {"role": "assistant", "content": "turn3"},
                 {"role": "user", "content": "u3"},
             ]
+            agent.last_real_tokens = 185_000
+            agent.last_real_msg_idx = 4
+            self.assertGreaterEqual(agent.current_context_tokens(long_msgs), 185_000)
             agent.cfg.keep_recent_results = 2
-            await agent.compact(long_msgs, force=True)
+            self.assertTrue(await agent.compact(long_msgs, force=False))
+            self.assertEqual(agent.last_real_tokens, 0)
             self.assertTrue(any("Voltage = 480 V" in str(m.get("content")) for m in long_msgs))
 
         asyncio.run(_run())
