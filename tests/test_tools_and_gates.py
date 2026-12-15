@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import io
 import json
@@ -303,6 +304,34 @@ class TestToolsAndGates(unittest.TestCase):
                 l1_ok, l1_issues, _ = await pe_gate.run_layer1_audit(sess, {}, agent.ledger)
                 self.assertFalse(l1_ok)
                 self.assertTrue(any("#DIV/0!" in i for i in l1_issues))
+
+                # Test MCPHub server-name prefix with underscores & image block extraction
+                img_buf = io.BytesIO()
+                Image.new("RGB", (64, 64), (10, 20, 30)).save(img_buf, format="PNG")
+                class _FakeMCP:
+                    async def call_tool(self, n, a):
+                        return {
+                            "content": [
+                                {"type": "text", "text": f"called:{n}"},
+                                {"type": "image", "data": base64.b64encode(img_buf.getvalue()).decode()},
+                            ],
+                            "isError": False,
+                        }
+                agent.mcp.clients["eng_app_v2"] = _FakeMCP()  # type: ignore[assignment]
+                cfg2 = harness.HarnessConfig(
+                    model="google-cloud/gemini-4-neon",
+                    base_url="http://mock/v1", api_key="k",
+                    enable_manifest=True, enable_ledger=True, enable_vision=True,
+                    enable_sandbox=False, enable_pe_mode="1", enable_cache=True,
+                    max_pe_reviews=1, max_l1_retries=2, pe_max_turns=4,
+                    tool_result_chars=30000, keep_recent_results=12, max_images=3,
+                    finish_margin_sec=180, pe_cutoff_sec=600,
+                )
+                agent2 = harness.EngineeringAgent(sess, cfg2, client=object())  # type: ignore[arg-type]
+                agent2.mcp.clients = agent.mcp.clients
+                txt_mcp, img_mcp = await agent2.run_tool("mcp_eng_app_v2__get__drawing_info", "{}")
+                self.assertIn("called:get__drawing_info", txt_mcp)
+                self.assertIsNotNone(img_mcp)
 
         asyncio.run(_run())
 

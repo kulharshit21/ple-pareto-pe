@@ -742,10 +742,16 @@ class MCPHub:
 
     async def call_mcp(self, full_or_server: str, tool: str | None, args: dict[str, Any]) -> str:
         if tool is None:
-            m = re.match(r"^mcp_([^_]+(?:_[^_]+)*)__(.+)$", full_or_server)
-            if not m:
+            server_name = ""
+            tool_name = ""
+            for sname in sorted(self.clients, key=len, reverse=True):
+                prefix = f"mcp_{sname}__"
+                if full_or_server.startswith(prefix):
+                    server_name = sname
+                    tool_name = full_or_server[len(prefix) :]
+                    break
+            if not server_name or not tool_name:
                 return json.dumps({"ok": False, "error": f"invalid direct MCP tool name: {full_or_server}"})
-            server_name, tool_name = m.group(1), m.group(2)
         else:
             server_name, tool_name = full_or_server, tool
         client = self.clients.get(server_name)
@@ -1156,13 +1162,49 @@ class EngineeringAgent:
 
         if name == "mcp_call":
             out = await self.mcp.call_mcp(str(args.get("server") or ""), str(args.get("tool") or ""), args.get("arguments") or {})
-            return clip(out, self.cfg.tool_result_chars), None
+            return await self._extract_mcp_output(out)
 
         if name.startswith("mcp_"):
             out = await self.mcp.call_mcp(name, None, args)
-            return clip(out, self.cfg.tool_result_chars), None
+            return await self._extract_mcp_output(out)
 
         return json.dumps({"ok": False, "error": f"unknown tool: {name}"}), None
+
+    async def _extract_mcp_output(self, raw_json: str) -> tuple[str, PendingImage | None]:
+        """Strip large base64 MCP image blocks cleanly and attach via PendingImage when vision enabled."""
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            return clip(raw_json, self.cfg.tool_result_chars), None
+        content = data.get("content") if isinstance(data, dict) else None
+        pending: PendingImage | None = None
+        if isinstance(content, list):
+            new_content = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image" and part.get("data"):
+                    b64_in = str(part["data"])
+                    if pending is None and self.cfg.enable_vision and not self.vision_runtime_disabled:
+                        try:
+                            import base64 as _b64
+                            from tools.vision import normalize_image_bytes
+
+                            norm, mime, _, sent_sz = await normalize_image_bytes(_b64.b64decode(b64_in))
+                            pending = PendingImage(
+                                label=f"[Attached MCP image ({sent_sz[0]}x{sent_sz[1]})]",
+                                mime=mime,
+                                b64=_b64.b64encode(norm).decode("ascii"),
+                                width=sent_sz[0],
+                                height=sent_sz[1],
+                                raw_bytes=len(norm),
+                            )
+                        except Exception:
+                            pass
+                    new_content.append({"type": "text", "text": "[MCP image payload extracted]"})
+                else:
+                    new_content.append(part)
+            data["content"] = new_content
+            return clip(json.dumps(data), self.cfg.tool_result_chars), pending
+        return clip(raw_json, self.cfg.tool_result_chars), None
 
     async def _run_layer2_pe_review(
         self,
