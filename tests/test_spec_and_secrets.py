@@ -63,7 +63,7 @@ class TestSpecAndSecrets(unittest.TestCase):
             if ln.strip() and not ln.strip().startswith("#")
         ]
         names = {ln.split("==")[0].lower() for ln in lines}
-        self.assertEqual(names, {"openai", "websockets", "pillow"})
+        self.assertEqual(names, {"openai", "websockets", "pillow", "certifi"})
 
     def test_serve_lazy_imports_no_pil_on_startup(self) -> None:
         code = (

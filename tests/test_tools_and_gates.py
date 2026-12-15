@@ -105,6 +105,10 @@ class TestToolsAndGates(unittest.TestCase):
             wb.save(root / "E-101_ADDENDUM_REV_2.xlsx")
             (root / "spec.pdf").write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n")
             (root / "note.eml").write_text("Subject: RFI #42 Clarification\n\nBody text.", encoding="utf-8")
+            app_tools = root / "ui_noise"
+            app_tools.mkdir()
+            for i in range(260):
+                (app_tools / f"Comp{i}.tsx").write_text("export const x = 1;", encoding="utf-8")
 
             proc = subprocess.run(
                 [sys.executable, "-c", manifest.TASK_PROBE_SCRIPT],
@@ -114,8 +118,12 @@ class TestToolsAndGates(unittest.TestCase):
                 check=True,
             )
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-            self.assertGreaterEqual(parsed["total_files"], 3)
+            self.assertGreaterEqual(parsed["total_files"], 263)
             self.assertTrue(any("addendum" in (w.get("flags") or []) or "rev" in (w.get("flags") or []) for w in parsed["warnings"]))
+            # Engineering files inspected even when 260+ .tsx files exist.
+            xlsx_rec = next((e for e in parsed["entries"] if e["path"].endswith("E-101_ADDENDUM_REV_2.xlsx")), None)
+            self.assertIsNotNone(xlsx_rec)
+            self.assertEqual(xlsx_rec.get("meta", {}).get("sheets"), ["FeederSchedule", "Summary"])
 
             summary = manifest.format_manifest_summary(parsed, max_chars=900)
             self.assertLessEqual(len(summary), 900)
@@ -204,12 +212,14 @@ class TestToolsAndGates(unittest.TestCase):
             assert spec and spec.loader
             spec.loader.exec_module(mod)
 
-            # Fallback unit conversion check (kW -> BTU/h, to_si)
+            # Fallback unit conversion check (kW -> BTU/h, to_si, kVA/V)
             btuh = mod.convert(10.0, "kW", "btu/h")
             self.assertAlmostEqual(btuh, 34121.4, delta=15.0)
             si_val, si_unit = mod.to_si(10.0, "kW")
             self.assertAlmostEqual(si_val, 10000.0)
             self.assertEqual(si_unit, "W")
+            self.assertEqual(mod.to_si(250.0, "kVA"), (250000.0, "VA"))
+            self.assertAlmostEqual(mod.convert(100.0, "kWh", "btu"), 341214.16, delta=5.0)
             with self.assertRaises(ValueError):
                 mod.convert(5.0, "m", "psi")
 
@@ -275,6 +285,8 @@ class TestToolsAndGates(unittest.TestCase):
                 wtools = [t["function"]["name"] for t in agent.worker_tools()]
                 self.assertNotIn("view_image", wtools)
                 self.assertNotIn("view_pdf", wtools)
+                self.assertFalse(vision.is_vision_capable("deepseek-v4-pro"))
+                self.assertTrue(vision.is_vision_capable("deepseek-flash"))
 
                 ro_res, _ = await agent.run_tool("bash", '{"command": "rm -rf /"}', readonly_mode=True)
                 self.assertIn("forbidden", ro_res)

@@ -773,8 +773,17 @@ class EngineeringAgent:
             self.client = client
             self._owns_client = False
         else:
+            ssl_verify: str | bool = True
+            if not os.environ.get("SSL_CERT_FILE") and not os.path.exists("/etc/ssl/certs/ca-certificates.crt"):
+                try:
+                    import certifi
+
+                    ssl_verify = certifi.where()
+                except ImportError:
+                    pass
             http_client = openai.DefaultAsyncHttpxClient(
                 trust_env=True,
+                verify=ssl_verify,
                 timeout=_httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0),
                 limits=_httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=300.0),
             )

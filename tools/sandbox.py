@@ -61,6 +61,37 @@ _UNIT_SCALE_SI = {
     "l/s": ("flow", 1e-3),
     "cfm": ("flow", 0.0004719474432),
     "gpm": ("flow", 6.30901964e-5),
+    # Electrical & Energy / Mass / Time
+    "v": ("volt", 1.0),
+    "mv": ("volt", 1e-3),
+    "kv": ("volt", 1e3),
+    "a": ("amp", 1.0),
+    "ma": ("amp", 1e-3),
+    "ka": ("amp", 1e3),
+    "va": ("app_power", 1.0),
+    "kva": ("app_power", 1e3),
+    "mva": ("app_power", 1e6),
+    "ohm": ("res", 1.0),
+    "mohm": ("res", 1e-3),
+    "kohm": ("res", 1e3),
+    "j": ("energy", 1.0),
+    "kj": ("energy", 1e3),
+    "mj": ("energy", 1e6),
+    "wh": ("energy", 3600.0),
+    "kwh": ("energy", 3.6e6),
+    "mwh": ("energy", 3.6e9),
+    "btu": ("energy", 1055.05585262),
+    "therm": ("energy", 1.05505585262e8),
+    "kg": ("mass", 1.0),
+    "g": ("mass", 1e-3),
+    "lbm": ("mass", 0.45359237),
+    "lb": ("mass", 0.45359237),
+    "ton": ("mass", 907.18474),
+    "tonne": ("mass", 1000.0),
+    "s": ("time", 1.0),
+    "min": ("time", 60.0),
+    "hr": ("time", 3600.0),
+    "h": ("time", 3600.0),
 }
 
 _XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
@@ -99,7 +130,21 @@ def to_si(value: float, unit: str) -> tuple[float, str]:
         q = reg.Quantity(value, unit).to_base_units()
         return float(q.magnitude), str(q.units)
     key = unit.strip().lower().replace(" ", "")
-    si_names = {"len": "m", "area": "m^2", "press": "Pa", "force": "N", "power": "W", "flow": "m^3/s"}
+    si_names = {
+        "len": "m",
+        "area": "m^2",
+        "press": "Pa",
+        "force": "N",
+        "power": "W",
+        "flow": "m^3/s",
+        "volt": "V",
+        "amp": "A",
+        "app_power": "VA",
+        "res": "ohm",
+        "energy": "J",
+        "mass": "kg",
+        "time": "s",
+    }
     if key in _UNIT_SCALE_SI:
         dim, mul = _UNIT_SCALE_SI[key]
         return float(value) * mul, si_names[dim]

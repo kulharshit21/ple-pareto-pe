@@ -1,3 +1,4 @@
 openai==3.69.1
 websockets==17.4
 pillow==13.0.0
+certifi==2026.11.20

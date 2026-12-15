@@ -33,15 +33,15 @@ max_entries = 2000
 max_seconds = 15.0
 max_file_parse_bytes = 50 * 1024 * 1024
 skip_dirs = {
-    ".git", "__pycache__", "node_modules", ".venv", "venv",
-    ".pytest_cache", ".mypy_cache", "_ple_runtime", "_ple_backup",
+    ".git", "__pycache__", "node_modules", ".venv", "venv", ".next",
+    "dist", ".pytest_cache", ".mypy_cache", ".cache", "_ple_runtime", "_ple_backup",
 }
+os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
+roots_raw = ["/filesystem", os.getcwd(), "/app"]
 flag_re = re.compile(
     r"(?i)(?:^|[^a-z0-9])(rev(?:ision)?|addend(?:um|a)?|draft|void|superseded|final|ifc|as[-_]?built)(?:[^a-z0-9]|$)"
 )
-
-roots_raw = [os.getcwd(), "/app", "/filesystem"]
-os_roots = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
+eng_exts = {".pdf", ".xlsx", ".xlsm", ".csv", ".docx", ".doc", ".ifc", ".dxf", ".dwg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".eml", ".md", ".txt", ".json"}
 roots = []
 seen_real = set()
 for r in roots_raw:
@@ -57,6 +57,7 @@ entries = []
 snapshot = {}
 ext_counts = {}
 warnings = []
+inspected_count = 0
 truncated_walk = False
 
 def inspect_file(path, size, ext):
@@ -149,10 +150,11 @@ for root in roots:
             rec = {"path": full, "size": size, "ext": ext}
             if flags:
                 rec["flags"] = flags
-            if len(entries) < 250 and (time.monotonic() - t0) < (max_seconds * 0.8):
+            if (ext in eng_exts or flags) and inspected_count < 250 and (time.monotonic() - t0) < (max_seconds * 0.8):
                 meta = inspect_file(full, size, ext)
                 if meta:
                     rec["meta"] = meta
+                inspected_count += 1
             entries.append(rec)
             if len(entries) >= max_entries:
                 truncated_walk = True
@@ -174,8 +176,9 @@ except Exception:
 
 # Keep stdout strictly under 60 KB (well below 100 KB evaluator exec output cap).
 flagged = [e for e in entries if e.get("flags")]
-unflagged = [e for e in entries if not e.get("flags")]
-prioritized = (flagged + unflagged)[:300]
+eng_entries = [e for e in entries if not e.get("flags") and e.get("ext") in eng_exts]
+other_entries = [e for e in entries if not e.get("flags") and e.get("ext") not in eng_exts]
+prioritized = (flagged + eng_entries + other_entries)[:300]
 
 out = {
     "roots": roots,
