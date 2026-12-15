@@ -721,7 +721,12 @@ class MCPHub:
             self.direct_tools = all_prefixed
         return len(self.clients)
 
-    def find_tools(self, query: str, server: str | None = None) -> str:
+    def all_prefixed_tools(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for items in self.schemas_by_server.values():
+            for it in items:
+                out.append(it["schema"])
+        return out
         q = (query or "").strip().lower()
         hits: list[dict[str, Any]] = []
         for sname, items in self.schemas_by_server.items():
@@ -857,7 +862,8 @@ class EngineeringAgent:
             tools.extend([VIEW_IMAGE_SCHEMA, VIEW_PDF_SCHEMA])
         if self.cfg.enable_ledger:
             tools.append(MANAGE_FACTS_LIST_SCHEMA)
-        tools.extend(filter_readonly_mcp_tools(self.mcp.direct_tools))
+        ro_mcp = filter_readonly_mcp_tools(self.mcp.all_prefixed_tools())
+        tools.extend(ro_mcp[:40])
         return tools
 
     async def _stream_chat_once(

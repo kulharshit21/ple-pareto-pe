@@ -114,7 +114,7 @@ print(json.dumps({"ok": len(issues) == 0, "issues": issues}))
 """
 
 READ_ONLY_MCP_NAME_RE = re.compile(
-    r"(?i)^mcp_[a-z0-9_-]+__(?:get|list|read|search|find|query|inspect|describe|fetch|show|check|view)[_-]"
+    r"(?i)^mcp_[a-z0-9_-]+__(?:get|list|read|search|find|query|inspect|describe|fetch|show|check|view|extract|lookup|preview|stat|summarize|count)[_-]"
 )
 
 PE_SYSTEM_PROMPT = (
