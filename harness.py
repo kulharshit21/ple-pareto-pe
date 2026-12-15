@@ -1371,7 +1371,12 @@ class EngineeringAgent:
                             content_arr.append({"type": "text", "text": im.label})
                             content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
                         messages.append({"role": "user", "content": content_arr})
-                        prune_old_images(messages, max_images=self.cfg.max_images)
+                        # Only hard-cap mid-turn at 2x max_images so prefix cache isn't busted on every new image;
+                        # compact() trims cleanly down to max_images at compaction boundaries.
+                        if self.cfg.max_images > 0:
+                            prune_old_images(messages, max_images=max(6, self.cfg.max_images * 2))
+                        else:
+                            prune_old_images(messages, max_images=0)
                     continue
 
                 # Model ended turn without tool calls. First catch length cutoff / empty reply.
