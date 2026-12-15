@@ -1,0 +1,299 @@
+"""Tests for Pillar 1 manifest, Pillar 2 ledger, Pillar 3 vision/PDF, Pillar 4 sandbox, Pillar 5 gates, and MCPHub."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+HARNESS_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HARNESS_ROOT))
+
+import harness  # noqa: E402
+from tools import ledger, manifest, pe_gate, sandbox, vision  # noqa: E402
+
+
+class _MockSession:
+    def __init__(self, tmp_dir: Path, time_sec: float | None = 3600.0) -> None:
+        self.tmp_dir = tmp_dir
+        self.workdir = str(tmp_dir)
+        self.instruction = "Design and output report."
+        self.limits = {"agent_timeout_sec": time_sec, "exec_timeout_sec": 600, "max_output_bytes": 100000, "max_write_bytes": 10000000}
+        self.mcp_servers = []
+        self.final_message = ""
+        self._rem = time_sec
+        self.exec_calls: list[str] = []
+
+    def time_left(self) -> float | None:
+        return self._rem
+
+    def _resolve(self, p: str) -> Path:
+        if p.startswith("/tmp/"):
+            return self.tmp_dir / ("_tmp_" + Path(p).name)
+        pp = Path(p)
+        return pp if pp.is_absolute() and pp.exists() else (self.tmp_dir / p)
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict:
+        import shlex
+
+        self.exec_calls.append(command)
+        adapted = command.replace("/tmp/_ple_view_img.png", str(self.tmp_dir / "_tmp__ple_view_img.png"))
+        adapted = adapted.replace("/tmp/_ple_view_pdf.png", str(self.tmp_dir / "_tmp__ple_view_pdf.png"))
+        if "mkdir -p /tmp/_ple_runtime" in adapted:
+            (self.tmp_dir / "_runtime").mkdir(exist_ok=True)
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+        if "rm -f " in adapted:
+            for tok in shlex.split(adapted)[2:]:
+                p = self._resolve(tok)
+                if p.exists():
+                    p.unlink()
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+        if "<<" in adapted:
+            first, rest = adapted.split("\n", 1)
+            marker = first.split("<<")[1].strip().strip("'\"")
+            body, _ = rest.rsplit(marker, 1)
+            tokens = shlex.split(first.split("<<")[0])
+            script_args = tokens[2:] if len(tokens) > 2 else []
+            proc = subprocess.run([sys.executable, "-c", body, *script_args], cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
+            return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        tokens = shlex.split(adapted)
+        if tokens and tokens[0] in ("python", "python3"):
+            tokens[0] = sys.executable
+            proc = subprocess.run(tokens, cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
+            return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        proc = subprocess.run(adapted, shell=True, cwd=str(self.tmp_dir), capture_output=True, text=True, timeout=timeout_sec)
+        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    async def read_file(self, path: str) -> bytes:
+        target = self._resolve(path)
+        return target.read_bytes()
+
+    async def write_file(self, path: str, data: bytes | str, append: bool = False) -> int:
+        target = self._resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        mode = "ab" if append else "wb"
+        with open(target, mode) as f:
+            f.write(raw)
+        return len(raw)
+
+    async def log(self, text: str) -> None:
+        return None
+
+    async def usage(self, model: str, input_tokens: int = 0, output_tokens: int = 0, cache_read_tokens: int = 0) -> None:
+        return None
+
+
+class TestToolsAndGates(unittest.TestCase):
+    def test_manifest_probe_and_truncation_cascade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            import openpyxl
+
+            wb = openpyxl.Workbook()
+            wb.active.title = "FeederSchedule"
+            wb.create_sheet("Summary")
+            wb.save(root / "E-101_ADDENDUM_REV_2.xlsx")
+            (root / "spec.pdf").write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n")
+            (root / "note.eml").write_text("Subject: RFI #42 Clarification\n\nBody text.", encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, "-c", manifest.TASK_PROBE_SCRIPT],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertGreaterEqual(parsed["total_files"], 3)
+            self.assertTrue(any("addendum" in (w.get("flags") or []) or "rev" in (w.get("flags") or []) for w in parsed["warnings"]))
+
+            summary = manifest.format_manifest_summary(parsed, max_chars=900)
+            self.assertLessEqual(len(summary), 900)
+            self.assertIn("E-101_ADDENDUM_REV_2.xlsx", summary)
+            self.assertIn("</workspace_index>", summary)
+
+            before = {"/app/in.xlsx": {"size": 100, "mtime_ns": 1}}
+            after = {
+                "/app/in.xlsx": {"size": 100, "mtime_ns": 1},
+                "/app/out.xlsx": {"size": 200, "mtime_ns": 2},
+                "/app/tools/.apps_data/state.json": {"size": 50, "mtime_ns": 2},
+            }
+            self.assertEqual(manifest.diff_snapshot(before, after), ["/app/out.xlsx"])
+
+    def test_ledger_schema_validation_and_hard_constraints(self) -> None:
+        fl = ledger.FactLedger()
+        r1 = json.loads(fl.handle({
+            "action": "record",
+            "parameter": "Voltage Drop",
+            "value": "4.2",
+            "unit": "%",
+            "kind": "hard_constraint",
+            "status": "FAIL",
+            "code_clause": "NEC 215.2(A)(4)",
+        }))
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["fact"]["id"], "F-001")
+        self.assertEqual(len(fl.unresolved_hard_constraints()), 1)
+
+        r_bad = json.loads(fl.handle({"action": "record", "parameter": "X", "value": "1", "status": "BOGUS"}))
+        self.assertFalse(r_bad["ok"])
+
+        fl.handle({"action": "update", "id": "F-001", "status": "PASS", "value": "2.4"})
+        self.assertEqual(len(fl.unresolved_hard_constraints()), 0)
+        self.assertIn("NEC 215.2(A)(4)", fl.render_compact())
+
+    def test_vision_image_resize_crop_and_rolling_eviction(self) -> None:
+        async def _run() -> None:
+            buf = io.BytesIO()
+            Image.new("RGB", (3200, 1600), color=(30, 90, 180)).save(buf, format="PNG")
+            norm, mime, orig_sz, sent_sz = await vision.normalize_image_bytes(buf.getvalue(), crop_box=(0.25, 0.25, 0.75, 0.75), max_dim=1024)
+            self.assertEqual(orig_sz, (3200, 1600))
+            self.assertLessEqual(max(sent_sz), 1024)
+            self.assertLessEqual(len(norm), vision.MAX_IMAGE_BYTES)
+            self.assertIn(mime, ("image/png", "image/jpeg"))
+
+            with tempfile.TemporaryDirectory() as td:
+                sess = _MockSession(Path(td))
+                img_path = Path(td) / "sheet.png"
+                img_path.write_bytes(buf.getvalue())
+                out_txt, pending = await vision.inspect_image_tool(sess, {"path": str(img_path), "crop_box": [0.0, 0.0, 0.5, 0.5]})
+                meta = json.loads(out_txt)
+                self.assertTrue(meta["ok"])
+                self.assertIsNotNone(pending)
+
+                # Invalid box validation
+                bad_txt, bad_p = await vision.inspect_image_tool(sess, {"path": str(img_path), "crop_box": [0.8, 0.0, 0.2, 1.0]})
+                self.assertFalse(json.loads(bad_txt)["ok"])
+                self.assertIsNone(bad_p)
+
+                # PDF fallback when text-only / no rasterizer
+                pdf_p = Path(td) / "blank.pdf"
+                pdf_p.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n")
+                pdf_txt, _ = await vision.inspect_pdf_tool(sess, {"path": str(pdf_p), "page": 1})
+                self.assertTrue(json.loads(pdf_txt)["ok"])
+
+            msgs = [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u1"}}]},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u2"}}]},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u3"}}]},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u4"}}]},
+            ]
+            dropped = vision.prune_old_images(msgs, max_images=3)
+            self.assertEqual(dropped, 1)
+            self.assertEqual(msgs[0]["content"][0]["type"], "text")
+            self.assertEqual(msgs[1]["content"][0]["type"], "image_url")
+
+        asyncio.run(_run())
+
+    def test_sandbox_eng_helpers_units_and_xlsx_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            helper_file = Path(td) / "eng_helpers.py"
+            helper_file.write_text(sandbox.ENG_HELPERS_SOURCE, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("ple_eng_helpers_test", helper_file)
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(mod)
+
+            # Fallback unit conversion check (kW -> BTU/h, to_si)
+            btuh = mod.convert(10.0, "kW", "btu/h")
+            self.assertAlmostEqual(btuh, 34121.4, delta=15.0)
+            si_val, si_unit = mod.to_si(10.0, "kW")
+            self.assertAlmostEqual(si_val, 10000.0)
+            self.assertEqual(si_unit, "W")
+            with self.assertRaises(ValueError):
+                mod.convert(5.0, "m", "psi")
+
+            import openpyxl
+
+            bad_wb = openpyxl.Workbook()
+            ws = bad_wb.active
+            ws["A1"] = "=1/0"
+            ws["B1"] = "#REF!"
+            bad_path = Path(td) / "bad.xlsx"
+            bad_wb.save(bad_path)
+            res = mod.audit_xlsx(str(bad_path), recalc=False)
+            self.assertFalse(res["ok"])
+            self.assertGreaterEqual(len(res["errors"]), 1)
+            self.assertIn("Sheet!A1", res["uncached_formulas"])
+
+            good_wb = openpyxl.Workbook()
+            good_wb.active["A1"] = 42.5
+            good_path = Path(td) / "good.xlsx"
+            good_wb.save(good_path)
+            self.assertTrue(mod.audit_xlsx(str(good_path), recalc=False)["ok"])
+
+    def test_pe_gate_verdicts_readonly_and_mcp_budget(self) -> None:
+        self.assertEqual(pe_gate.parse_pe_verdict("PASS\nEverything checks out."), (True, []))
+        ok, issues = pe_gate.parse_pe_verdict("FAIL:\n1. Wrong voltage drop\n2. Missing cover sheet")
+        self.assertFalse(ok)
+        self.assertEqual(len(issues), 2)
+
+        mcp_tools = [
+            {"type": "function", "function": {"name": "mcp_apps__get_project_info", "parameters": {}}},
+            {"type": "function", "function": {"name": "mcp_apps__update_pipe_size", "parameters": {}}},
+            {"type": "function", "function": {"name": "mcp_apps__list_panels", "parameters": {}}},
+        ]
+        ro = pe_gate.filter_readonly_mcp_tools(mcp_tools)
+        ro_names = [t["function"]["name"] for t in ro]
+        self.assertEqual(ro_names, ["mcp_apps__get_project_info", "mcp_apps__list_panels"])
+
+        # Layer 1 file error & readonly tool rejection check
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                sess = _MockSession(Path(td))
+                cfg = harness.HarnessConfig(
+                    model="google-cloud/gpt-oss-120b",
+                    base_url="http://mock/v1",
+                    api_key="k",
+                    enable_manifest=True,
+                    enable_ledger=True,
+                    enable_vision=True,
+                    enable_sandbox=False,
+                    enable_pe_mode="1",
+                    enable_cache=True,
+                    max_pe_reviews=1,
+                    max_l1_retries=2,
+                    pe_max_turns=4,
+                    tool_result_chars=30000,
+                    keep_recent_results=12,
+                    max_images=3,
+                    finish_margin_sec=180,
+                    pe_cutoff_sec=600,
+                )
+                agent = harness.EngineeringAgent(sess, cfg, client=object())  # type: ignore[arg-type]
+                # gpt-oss-120b suppresses vision tools cleanly
+                wtools = [t["function"]["name"] for t in agent.worker_tools()]
+                self.assertNotIn("view_image", wtools)
+                self.assertNotIn("view_pdf", wtools)
+
+                ro_res, _ = await agent.run_tool("bash", '{"command": "rm -rf /"}', readonly_mode=True)
+                self.assertIn("forbidden", ro_res)
+                rw_fact, _ = await agent.run_tool("manage_facts", '{"action":"record","parameter":"X","value":"1"}', readonly_mode=True)
+                self.assertIn("only", rw_fact)
+
+                # Test L1 catching corrupted xlsx created after baseline
+                bad_xlsx = Path(td) / "deliverable.xlsx"
+                import openpyxl
+
+                wb = openpyxl.Workbook()
+                wb.active["A1"] = "#DIV/0!"
+                wb.save(bad_xlsx)
+                l1_ok, l1_issues, _ = await pe_gate.run_layer1_audit(sess, {}, agent.ledger)
+                self.assertFalse(l1_ok)
+                self.assertTrue(any("#DIV/0!" in i for i in l1_issues))
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

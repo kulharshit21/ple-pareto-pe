@@ -1,0 +1,284 @@
+"""Pillar 1: Pure-stdlib task-container workspace pre-indexer and snapshot diff."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any
+
+import taskbridge
+
+MAX_MANIFEST_CHARS = 14_000
+MAX_SCAN_ENTRIES = 2000
+SKIP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    "_ple_runtime",
+    "_ple_backup",
+})
+
+# Self-contained pure-stdlib probe executed once inside the task container.
+TASK_PROBE_SCRIPT = r"""
+import json, os, re, shutil, time, zipfile
+from xml.etree import ElementTree as ET
+
+t0 = time.monotonic()
+max_entries = 2000
+max_seconds = 15.0
+max_file_parse_bytes = 50 * 1024 * 1024
+skip_dirs = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv",
+    ".pytest_cache", ".mypy_cache", "_ple_runtime", "_ple_backup",
+}
+flag_re = re.compile(
+    r"(?i)(?:^|[^a-z0-9])(rev(?:ision)?|addend(?:um|a)?|draft|void|superseded|final|ifc|as[-_]?built)(?:[^a-z0-9]|$)"
+)
+
+roots_raw = [os.getcwd(), "/app", "/filesystem"]
+roots = []
+seen_real = set()
+for r in roots_raw:
+    if os.path.isdir(r):
+        rp = os.path.realpath(r)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            roots.append(r)
+
+entries = []
+snapshot = {}
+ext_counts = {}
+warnings = []
+truncated_walk = False
+
+def inspect_file(path, size, ext):
+    info = {}
+    if size <= 0 or size > max_file_parse_bytes:
+        return info
+    try:
+        if ext in (".xlsx", ".xlsm"):
+            with zipfile.ZipFile(path, "r") as zf:
+                if "xl/workbook.xml" in zf.namelist():
+                    xml_bytes = zf.read("xl/workbook.xml")[:250000]
+                    root = ET.fromstring(xml_bytes)
+                    sheets = [el.attrib.get("name", "") for el in root.iter() if el.tag.endswith("sheet")]
+                    info["sheets"] = [s for s in sheets if s][:20]
+        elif ext == ".docx":
+            with zipfile.ZipFile(path, "r") as zf:
+                if "word/document.xml" in zf.namelist():
+                    xml_bytes = zf.read("word/document.xml")[:300000]
+                    root = ET.fromstring(xml_bytes)
+                    texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+                    if texts:
+                        info["preview"] = " | ".join(texts[:8])[:200]
+        elif ext == ".pdf":
+            with open(path, "rb") as f:
+                head = f.read(524288)
+                if size > 524288:
+                    f.seek(max(0, size - 524288))
+                    tail = f.read(524288)
+                else:
+                    tail = b""
+            cnt = len(re.findall(rb"/Type\s*/Page\b", head + tail))
+            if cnt:
+                info["est_pages"] = cnt
+        elif ext == ".ifc":
+            with open(path, "rb") as f:
+                chunk = f.read(65536).decode("utf-8", "ignore")
+            m = re.search(r"FILE_SCHEMA\s*\(\s*\('([^']+)'", chunk)
+            if m:
+                info["schema"] = m.group(1)
+        elif ext == ".dxf":
+            with open(path, "rb") as f:
+                chunk = f.read(131072).decode("utf-8", "ignore")
+            m = re.search(r"\$INSUNITS\s+\d+\s+(\d+)", chunk)
+            if m:
+                info["insunits"] = m.group(1)
+        elif ext == ".dwg":
+            with open(path, "rb") as f:
+                hdr = f.read(16).decode("ascii", "ignore")
+            info["hdr"] = hdr[:6]
+            conv = shutil.which("dwg2dxf") or shutil.which("ODAFileConverter")
+            info["converter"] = os.path.basename(conv) if conv else None
+        elif ext in (".eml", ".html", ".htm"):
+            with open(path, "rb") as f:
+                chunk = f.read(32768).decode("utf-8", "ignore")
+            if ext == ".eml":
+                m = re.search(r"(?im)^Subject:\s*(.+)$", chunk)
+            else:
+                m = re.search(r"(?is)<title>\s*(.+?)\s*</title>", chunk)
+            if m:
+                info["title"] = m.group(1).strip()[:120]
+        elif ext == ".zip":
+            with zipfile.ZipFile(path, "r") as zf:
+                info["members"] = zf.namelist()[:15]
+    except Exception as exc:
+        info["err"] = type(exc).__name__
+    return info
+
+for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+        if time.monotonic() - t0 > max_seconds or len(entries) >= max_entries:
+            truncated_walk = True
+            break
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(full)
+                size = int(st.st_size)
+                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+            except OSError:
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            ext_counts[ext or "<none>"] = ext_counts.get(ext or "<none>", 0) + 1
+            snapshot[full] = {"size": size, "mtime_ns": mtime_ns}
+            flags = sorted({m.group(1).lower() for m in flag_re.finditer(fn)})
+            if flags:
+                warnings.append({"path": full, "flags": flags})
+            rec = {"path": full, "size": size, "ext": ext}
+            if flags:
+                rec["flags"] = flags
+            if len(entries) < 250 and (time.monotonic() - t0) < (max_seconds * 0.8):
+                meta = inspect_file(full, size, ext)
+                if meta:
+                    rec["meta"] = meta
+            entries.append(rec)
+            if len(entries) >= max_entries:
+                truncated_walk = True
+                break
+    if truncated_walk:
+        break
+
+tools_avail = {
+    name: bool(shutil.which(name))
+    for name in ("python3", "pdftoppm", "pdftotext", "pdfinfo", "soffice", "gs", "dwg2dxf")
+}
+out = {
+    "roots": roots,
+    "total_files": len(entries),
+    "truncated": truncated_walk,
+    "ext_counts": ext_counts,
+    "tools_avail": tools_avail,
+    "warnings": warnings[:80],
+    "entries": entries,
+    "snapshot": snapshot,
+    "ms": int((time.monotonic() - t0) * 1000),
+}
+print(json.dumps(out, separators=(",", ":")))
+"""
+
+
+def format_manifest_summary(raw: dict[str, Any], max_chars: int = MAX_MANIFEST_CHARS) -> str:
+    """Format workspace manifest compactly with deterministic truncation."""
+    roots = raw.get("roots") or []
+    ext_counts = raw.get("ext_counts") or {}
+    tools_avail = raw.get("tools_avail") or {}
+    warnings = raw.get("warnings") or []
+    entries = list(raw.get("entries") or [])
+
+    avail_list = [k for k, v in sorted(tools_avail.items()) if v]
+    ext_str = ", ".join(f"{k}:{v}" for k, v in sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    lines = [
+        "<workspace_index>",
+        f"roots={roots} total_files={raw.get('total_files', len(entries))} truncated={bool(raw.get('truncated'))} scan_ms={raw.get('ms', 0)}",
+        f"extensions: {ext_str}",
+        f"task_cli_tools: {', '.join(avail_list) or 'none'}",
+    ]
+    if warnings:
+        lines.append("revision_or_status_flags (verify governing issue before relying):")
+        for w in warnings[:40]:
+            lines.append(f"  ! {w.get('path')} [{','.join(w.get('flags') or [])}]")
+
+    # Prioritize flagged entries and shallow paths first.
+    entries_sorted = sorted(
+        entries,
+        key=lambda e: (0 if e.get("flags") else 1, e.get("path", "").count("/"), e.get("path", "")),
+    )
+
+    lines.append("files:")
+    header = "\n".join(lines)
+    budget = max(512, max_chars - len(header) - 64)
+    body: list[str] = []
+    used = 0
+    omitted = 0
+    for rec in entries_sorted:
+        meta = rec.get("meta")
+        meta_s = f" {json.dumps(meta, separators=(',', ':'))}" if meta else ""
+        if len(meta_s) > 220:
+            meta_s = meta_s[:217] + "..."
+        line = f"  {rec.get('path')} ({rec.get('size', 0)}B){meta_s}"
+        if used + len(line) + 1 > budget:
+            omitted += 1
+            continue
+        body.append(line)
+        used += len(line) + 1
+
+    if omitted:
+        body.append(f"  ... ({omitted} additional files omitted; inspect with bash if needed)")
+    body.append("</workspace_index>")
+    text = header + "\n" + "\n".join(body)
+    if len(text) > max_chars:
+        text = text[: max_chars - 24] + "\n</workspace_index>"
+    return text
+
+
+async def build_workspace_manifest(
+    session: taskbridge.Session,
+    timeout_sec: int = 90,
+) -> tuple[str, dict[str, dict[str, int]], dict[str, Any]]:
+    """Run stdlib workspace scan inside the task container and return summary, snapshot, stats."""
+    cmd = "python3 - <<'__PLE_MANIFEST_EOF__'\n" + TASK_PROBE_SCRIPT + "\n__PLE_MANIFEST_EOF__\n"
+    res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
+    if not res.get("ok") or res.get("exit_code", 1) != 0:
+        err = (res.get("stderr") or res.get("error") or res.get("stdout") or "manifest failed")[:400]
+        return "", {}, {"ok": False, "error": err}
+    stdout = (res.get("stdout") or "").strip()
+    try:
+        # Handle optional leading noise by parsing the last JSON object line.
+        last_line = stdout.splitlines()[-1] if stdout else "{}"
+        parsed = json.loads(last_line)
+    except Exception as exc:
+        return "", {}, {"ok": False, "error": f"json parse error: {exc}"}
+
+    snapshot = parsed.get("snapshot") or {}
+    summary = format_manifest_summary(parsed)
+    ext_counts = parsed.get("ext_counts") or {}
+    pdf_count = sum(v for k, v in ext_counts.items() if k == ".pdf")
+    xlsx_count = sum(v for k, v in ext_counts.items() if k in (".xlsx", ".xlsm", ".csv"))
+    cad_count = sum(v for k, v in ext_counts.items() if k in (".ifc", ".dxf", ".dwg"))
+    stats = {
+        "ok": True,
+        "files": parsed.get("total_files", 0),
+        "pdfs": pdf_count,
+        "xlsx": xlsx_count,
+        "cad": cad_count,
+        "warnings": len(parsed.get("warnings") or []),
+        "ms": parsed.get("ms", 0),
+    }
+    return summary, snapshot, stats
+
+
+def diff_snapshot(
+    before: dict[str, dict[str, int]],
+    after: dict[str, dict[str, int]],
+) -> list[str]:
+    """Return paths added or modified relative to Turn-0 baseline snapshot."""
+    if not after:
+        return []
+    changed: list[str] = []
+    for path, meta in sorted(after.items()):
+        if "/_ple_" in path or "/.apps_data/" in path or "/__pycache__/" in path:
+            continue
+        prev = before.get(path)
+        if prev is None or prev.get("size") != meta.get("size") or prev.get("mtime_ns") != meta.get("mtime_ns"):
+            changed.append(path)
+    return changed

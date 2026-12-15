@@ -1,0 +1,11 @@
+# Enforce LF line endings for WSL 2 / Docker Debian parity
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.pdf binary
+*.xlsx binary
+*.docx binary
+*.ifc binary

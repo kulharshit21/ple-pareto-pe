@@ -1,0 +1,1410 @@
+"""Core autonomous PE agent harness for Physical-Engineering's Last Exam (PLE).
+
+Extends the proven streaming, retry, remedy(), MCP catalog discovery, boundary-safe
+compaction, thinking-signature preservation, and timeout mechanics from
+`ple/sample_submissions/custom-openai/serve.py` with modular, env-flagged pillars:
+  - PLE_ENABLE_MANIFEST: pure-stdlib workspace pre-indexer + snapshot baseline
+  - PLE_ENABLE_LEDGER:   in-memory evidence ledger (`manage_facts`)
+  - PLE_ENABLE_VISION:   task-side cropped `view_image` & `view_pdf` inspection
+  - PLE_ENABLE_SANDBOX:  task-side `eng_helpers.py` (`pint`/LibreOffice/XLSX/DOCX/IFC audit)
+  - PLE_ENABLE_PE_GATE:  Layer 1 snapshot-diff gate + read-only Layer 2 PE audit
+  - PLE_ENABLE_CACHE:    explicit Claude cache breakpoints + cache-safe turn ordering
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import json
+import os
+import re
+import sys
+import time
+from typing import Any
+
+import httpx
+import openai
+import taskbridge
+
+from tools.ledger import MANAGE_FACTS_LIST_SCHEMA, MANAGE_FACTS_SCHEMA, FactLedger
+from tools.manifest import build_workspace_manifest
+from tools.pe_gate import (
+    PE_SYSTEM_PROMPT,
+    backup_deliverables,
+    filter_readonly_mcp_tools,
+    parse_pe_verdict,
+    restore_zero_byte_deliverables,
+    run_layer1_audit,
+)
+from tools.sandbox import SANDBOX_PROMPT_NOTE, stage_eng_helpers
+from tools.vision import (
+    VIEW_IMAGE_SCHEMA,
+    VIEW_PDF_SCHEMA,
+    PendingImage,
+    inspect_image_tool,
+    inspect_pdf_tool,
+    is_vision_capable,
+    prune_old_images,
+    strip_all_images,
+)
+
+RETRY_WAITS = (2, 5, 12, 25, 45)
+DEFAULT_TOOL_RESULT_CHARS = 30_000
+DEFAULT_KEEP_RECENT_RESULTS = 12
+DEFAULT_MAX_IMAGES = 3
+DEFAULT_FINISH_MARGIN_SEC = 180
+DEFAULT_PE_CUTOFF_SEC = 600
+DEFAULT_PE_MAX_TURNS = 8
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 128
+
+CONTEXT_LIMITS = (
+    ("gpt-oss-120b", 128_000),
+    ("claude-opus-5-5", 200_000),
+    ("claude-", 200_000),
+    ("gemini-4", 1_000_000),
+    ("gemini-3", 1_000_000),
+    ("glm-5", 200_000),
+    ("gemma-4", 128_000),
+    ("llama-4", 200_000),
+)
+
+COMPACT_AT_DEFAULTS = (
+    ("gpt-oss-120b", 85_000),
+    ("claude-opus-5-5", 140_000),
+    ("claude-", 140_000),
+    ("glm-5", 140_000),
+    ("llama-4", 140_000),
+    ("gemma-4", 85_000),
+    ("gemini-4", 180_000),
+    ("gemini-3", 180_000),
+)
+
+SYSTEM_PROMPT = (
+    "You are an autonomous Principal Physical Engineer executing complex real-world engineering tasks "
+    "(Structural, Civil, Electrical, Mechanical).\n"
+    "Workflow discipline:\n"
+    "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings.\n"
+    "2. Read specs, schedules, emails, and drawings thoroughly. On PDF sheets or images, zoom into key "
+    "regions/legends/callouts using `view_pdf` / `view_image` before quoting dimensions or schedules.\n"
+    "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
+    "Python via `bash` (never guess arithmetic or convert IP/SI units mentally).\n"
+    "4. Audit generated spreadsheets (`.xlsx`/`.xlsm`), documents (`.docx`), or CAD/BIM files before finishing "
+    "(verify zero formula errors like `#REF!`/`#DIV/0!` and verify hard constraints pass).\n"
+    "5. Do not leave detached `env -i` background processes running. Only report verified files, numbers, "
+    "and observed command results in your final response."
+)
+
+SUMMARY_PROMPT = (
+    "Summarize the engineering trajectory so far concisely and faithfully for task continuation.\n"
+    "Preserve EVERY verified physical quantity, dimension, material grade, code clause, calculation result, "
+    "file path written or modified, remaining requirements, and unresolved defects.\n"
+    "Never invent values not directly observed in tool outputs."
+)
+
+BASE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command inside the offline task container (`workdir`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run via bash -c."},
+                    "timeout_sec": {"type": "integer", "description": "Optional timeout (capped to 600s and deadline)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a UTF-8 text file (up to line/char limit) inside the task container.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path."},
+                    "offset": {"type": "integer", "description": "1-based start line (default 1)."},
+                    "limit": {"type": "integer", "description": "Max lines to read (default 250)."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a UTF-8 text file inside the task container.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path."},
+                    "content": {"type": "string", "description": "Complete UTF-8 text content."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace exact text inside a UTF-8 text file (or create/edit cleanly).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path."},
+                    "old_text": {"type": "string", "description": "Exact existing substring to replace."},
+                    "new_text": {"type": "string", "description": "Replacement substring."},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+]
+
+MCP_FIND_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "mcp_find",
+        "description": "Search local MCP server tool schemas by keyword or server name.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Case-insensitive keyword filter."},
+                "server": {"type": "string", "description": "Optional MCP server name filter."},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+MCP_CALL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "mcp_call",
+        "description": "Invoke an MCP tool discovered via `mcp_find`.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "MCP server name."},
+                "tool": {"type": "string", "description": "Exact MCP tool name (without mcp_ prefix)."},
+                "arguments": {"type": "object", "description": "Tool arguments object."},
+            },
+            "required": ["server", "tool", "arguments"],
+        },
+    },
+}
+
+
+def _env_flag(name: str, default: str = "1") -> str:
+    return (os.environ.get(name, default) or default).strip().lower()
+
+
+def _env_int(name: str, default: int, lo: int = 0) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return max(lo, int(raw))
+    except ValueError:
+        return default
+
+
+@dataclasses.dataclass
+class HarnessConfig:
+    model: str
+    base_url: str
+    api_key: str
+    enable_manifest: bool
+    enable_ledger: bool
+    enable_vision: bool
+    enable_sandbox: bool
+    enable_pe_mode: str  # "1", "l1", or "0"
+    enable_cache: bool
+    max_pe_reviews: int
+    max_l1_retries: int
+    pe_max_turns: int
+    tool_result_chars: int
+    keep_recent_results: int
+    max_images: int
+    finish_margin_sec: int
+    pe_cutoff_sec: int
+
+    @classmethod
+    def from_env(cls) -> HarnessConfig:
+        model = os.environ.get("MODEL_NAME", "").strip()
+        base_url = (os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "").strip()
+        api_key = (os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "no-key").strip()
+        pe_raw = _env_flag("PLE_ENABLE_PE_GATE", "1")
+        if pe_raw in ("0", "false", "no", "off"):
+            pe_mode = "0"
+        elif pe_raw in ("l1", "layer1"):
+            pe_mode = "l1"
+        else:
+            pe_mode = "1"
+        return cls(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            enable_manifest=_env_flag("PLE_ENABLE_MANIFEST", "1") not in ("0", "false", "off", "no"),
+            enable_ledger=_env_flag("PLE_ENABLE_LEDGER", "1") not in ("0", "false", "off", "no"),
+            enable_vision=_env_flag("PLE_ENABLE_VISION", "1") not in ("0", "false", "off", "no"),
+            enable_sandbox=_env_flag("PLE_ENABLE_SANDBOX", "1") not in ("0", "false", "off", "no"),
+            enable_pe_mode=pe_mode,
+            enable_cache=_env_flag("PLE_ENABLE_CACHE", "1") not in ("0", "false", "off", "no"),
+            max_pe_reviews=_env_int("PLE_MAX_PE_REVIEWS", 1, lo=0),
+            max_l1_retries=_env_int("PLE_MAX_L1_RETRIES", 2, lo=0),
+            pe_max_turns=_env_int("PLE_PE_MAX_TURNS", DEFAULT_PE_MAX_TURNS, lo=1),
+            tool_result_chars=_env_int("PLE_TOOL_RESULT_CHARS", DEFAULT_TOOL_RESULT_CHARS, lo=2000),
+            keep_recent_results=_env_int("PLE_KEEP_RECENT_RESULTS", DEFAULT_KEEP_RECENT_RESULTS, lo=2),
+            max_images=_env_int("PLE_MAX_IMAGES", DEFAULT_MAX_IMAGES, lo=0),
+            finish_margin_sec=_env_int("PLE_FINISH_MARGIN_SEC", DEFAULT_FINISH_MARGIN_SEC, lo=5),
+            pe_cutoff_sec=_env_int("PLE_PE_CUTOFF_SEC", DEFAULT_PE_CUTOFF_SEC, lo=30),
+        )
+
+    def flags_slug(self) -> str:
+        return (
+            f"m={int(self.enable_manifest)},l={int(self.enable_ledger)},"
+            f"v={int(self.enable_vision)},s={int(self.enable_sandbox)},"
+            f"pe={self.enable_pe_mode},c={int(self.enable_cache)}"
+        )
+
+
+def model_kind(model_name: str) -> str:
+    low = (model_name or "").lower()
+    if "claude" in low or "opus" in low or "sonnet" in low or "haiku" in low:
+        return "claude"
+    if "gemini" in low or "gemma" in low:
+        return "gemini"
+    return "openai"
+
+
+def default_compact_at(model_name: str) -> int:
+    override = _env_int("PLE_COMPACT_AT_TOKENS", 0, lo=0)
+    if override >= 8000:
+        return override
+    low = (model_name or "").lower()
+    for prefix, val in COMPACT_AT_DEFAULTS:
+        if prefix in low:
+            return val
+    return 140_000
+
+
+def clip(text: str, max_chars: int = DEFAULT_TOOL_RESULT_CHARS) -> str:
+    """Clip large text using 2/3 head + 1/3 tail preservation."""
+    if len(text) <= max_chars:
+        return text
+    head = (max_chars * 2) // 3
+    tail = max_chars - head
+    dropped = len(text) - head - tail
+    return f"{text[:head]}\n\n... [{dropped} chars omitted] ...\n\n{text[-tail:]}"
+
+
+def _clean_token(val: Any) -> str:
+    s = re.sub(r"\s+", "_", str(val).strip())
+    return s or "-"
+
+
+async def emit_telem(session: taskbridge.Session, event: str, **fields: Any) -> None:
+    """Emit structured [TELEM] event to both session.log (relay) and stderr (serve.log)."""
+    kv = " ".join(f"{k}={_clean_token(v)}" for k, v in fields.items())
+    line = f"[TELEM] {event} {kv}".strip()
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+    await session.log(line)
+
+
+def estimate_message_tokens(msg: dict[str, Any]) -> int:
+    """Rough char//4 token estimate, excluding base64 image payloads (1,200 fixed per image)."""
+    chars = 16
+    content = msg.get("content")
+    image_tokens = 0
+    if isinstance(content, str):
+        chars += len(content)
+    elif isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url":
+                image_tokens += 1200
+            elif ptype == "text":
+                chars += len(part.get("text") or "")
+            else:
+                chars += len(json.dumps(part))
+    if "tool_calls" in msg:
+        chars += len(json.dumps(msg["tool_calls"]))
+    if "reasoning_content" in msg and msg["reasoning_content"]:
+        chars += len(str(msg["reasoning_content"]))
+    if "thinking_blocks" in msg and msg["thinking_blocks"]:
+        chars += len(json.dumps(msg["thinking_blocks"]))
+    return (chars // 4) + image_tokens
+
+
+def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    return sum(estimate_message_tokens(m) for m in messages)
+
+
+def signed_thinking_blocks(blocks: Any) -> list[dict[str, Any]]:
+    """Keep only thinking blocks carrying cryptographic signature (Anthropic rule)."""
+    if not isinstance(blocks, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for b in blocks:
+        if isinstance(b, dict) and b.get("signature"):
+            out.append(b)
+    return out
+
+
+def mark_claude_cache(messages: list[dict[str, Any]], enable_cache: bool) -> list[dict[str, Any]]:
+    """Apply explicit `cache_control: ephemeral` markers safely (<= 4 breakpoints)."""
+    copied = copy.deepcopy(messages)
+    if not enable_cache or not copied:
+        return copied
+
+    def _mark_msg(m: dict[str, Any]) -> None:
+        c = m.get("content")
+        if isinstance(c, str):
+            m["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
+        elif isinstance(c, list) and c:
+            for idx in range(len(c) - 1, -1, -1):
+                if isinstance(c[idx], dict) and c[idx].get("type") == "text":
+                    c[idx]["cache_control"] = {"type": "ephemeral"}
+                    break
+
+    _mark_msg(copied[0])  # System prompt breakpoint
+    if len(copied) >= 2:
+        _mark_msg(copied[-1])  # Latest turn boundary breakpoint
+    return copied
+
+
+def build_chat_kwargs(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    *,
+    enable_cache: bool,
+    max_tokens_cap: int | None = None,
+    effort_override: str | None = "DEFAULT",
+    use_legacy_max_tokens: bool = False,
+) -> dict[str, Any]:
+    """Build Chat Completions kwargs respecting `ple/docs/models.md` constraints."""
+    kind = model_kind(model)
+    msgs = mark_claude_cache(messages, enable_cache) if kind == "claude" else messages
+
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": msgs,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+
+    if kind == "claude":
+        mt = min(max_tokens_cap or 32_000, 32_000)
+        kwargs["max_tokens"] = mt
+        # Never send temperature/top_p/top_k/budget_tokens on Claude Opus 5.5
+        if effort_override != "NONE":
+            eff = "max" if effort_override == "DEFAULT" else effort_override
+            if eff in ("low", "medium", "high", "max"):
+                kwargs["reasoning_effort"] = eff
+    elif kind == "gemini":
+        mt = min(max_tokens_cap or 65_536, 65_536)
+        kwargs["max_completion_tokens" if not use_legacy_max_tokens else "max_tokens"] = mt
+        # Gemini 4 peaks at reasoning_effort="high" (never MAX or thinkingBudget)
+        if effort_override != "NONE":
+            eff = "high" if effort_override in ("DEFAULT", "max") else effort_override
+            if eff in ("low", "medium", "high"):
+                kwargs["reasoning_effort"] = eff
+    else:
+        mt = min(max_tokens_cap or 32_768, 32_768)
+        kwargs["max_completion_tokens" if not use_legacy_max_tokens else "max_tokens"] = mt
+        if effort_override != "NONE":
+            eff = "high" if effort_override in ("DEFAULT", "max") else effort_override
+            if eff in ("low", "medium", "high"):
+                kwargs["reasoning_effort"] = eff
+    return kwargs
+
+
+def to_responses_input(messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
+    """Translate Chat Completions history to OpenAI Responses API `(instructions, input)`."""
+    instructions: str | None = None
+    items: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system" and instructions is None and isinstance(content, str):
+            instructions = content
+            continue
+        if role == "assistant":
+            if content:
+                txt = content if isinstance(content, str) else json.dumps(content)
+                items.append({"role": "assistant", "content": [{"type": "output_text", "text": txt}]})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                items.append({
+                    "type": "function_call",
+                    "call_id": tc.get("id") or "",
+                    "name": fn.get("name") or "",
+                    "arguments": fn.get("arguments") or "{}",
+                })
+        elif role == "tool":
+            out_txt = content if isinstance(content, str) else json.dumps(content)
+            items.append({
+                "type": "function_call_output",
+                "call_id": m.get("tool_call_id") or "",
+                "output": out_txt,
+            })
+        else:
+            if isinstance(content, list):
+                parts: list[dict[str, Any]] = []
+                for p in content:
+                    if not isinstance(p, dict):
+                        continue
+                    if p.get("type") == "text":
+                        parts.append({"type": "input_text", "text": p.get("text") or ""})
+                    elif p.get("type") == "image_url":
+                        url = ((p.get("image_url") or {}).get("url") or "")
+                        if url:
+                            parts.append({"type": "input_image", "image_url": url})
+                items.append({"role": "user", "content": parts})
+            else:
+                items.append({"role": "user", "content": str(content or "")})
+    return instructions, items
+
+
+@dataclasses.dataclass
+class LLMReply:
+    content: str = ""
+    reasoning_content: str = ""
+    thinking_blocks: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    extra_content: dict[str, Any] | None = None
+    finish_reason: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    def to_assistant_message(self) -> dict[str, Any]:
+        msg: dict[str, Any] = {"role": "assistant", "content": self.content or None}
+        if self.tool_calls:
+            msg["tool_calls"] = self.tool_calls
+        if self.reasoning_content:
+            msg["reasoning_content"] = self.reasoning_content
+        signed = signed_thinking_blocks(self.thinking_blocks)
+        if signed:
+            msg["thinking_blocks"] = signed
+        if self.extra_content:
+            msg["extra_content"] = self.extra_content
+        return msg
+
+
+class _DeltaAccumulator:
+    """Merge OpenAI / Gemini / Claude Chat Completions SSE chunks faithfully."""
+
+    def __init__(self) -> None:
+        self.content_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
+        self.thinking_blocks: dict[int, dict[str, Any]] = {}
+        self.tool_calls: dict[int, dict[str, Any]] = {}
+        self.extra_content: dict[str, Any] | None = None
+        self.finish_reason: str | None = None
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cache_read_tokens = 0
+
+    def feed(self, chunk: Any) -> str:
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            self.input_tokens = int(getattr(usage, "prompt_tokens", 0) or self.input_tokens)
+            self.output_tokens = int(getattr(usage, "completion_tokens", 0) or self.output_tokens)
+            details = getattr(usage, "prompt_tokens_details", None)
+            if details is not None:
+                self.cache_read_tokens = int(getattr(details, "cached_tokens", 0) or self.cache_read_tokens)
+            c_read = getattr(usage, "cache_read_input_tokens", None)
+            if c_read is not None:
+                self.cache_read_tokens = int(c_read or self.cache_read_tokens)
+
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            return ""
+        c0 = choices[0]
+        fr = getattr(c0, "finish_reason", None)
+        if fr:
+            self.finish_reason = fr
+        delta = getattr(c0, "delta", None)
+        if delta is None:
+            return ""
+
+        d_extra = getattr(delta, "model_extra", None) or {}
+        if isinstance(d_extra, dict) and d_extra.get("extra_content"):
+            self.extra_content = d_extra["extra_content"]
+
+        text_added = ""
+        content = getattr(delta, "content", None)
+        if content:
+            self.content_parts.append(content)
+            text_added = content
+
+        rc = getattr(delta, "reasoning_content", None) or d_extra.get("reasoning_content")
+        if rc:
+            self.reasoning_parts.append(str(rc))
+
+        tb = getattr(delta, "thinking_blocks", None) or d_extra.get("thinking_blocks")
+        if isinstance(tb, list):
+            for idx, blk in enumerate(tb):
+                if not isinstance(blk, dict):
+                    continue
+                bidx = int(blk.get("index", idx))
+                cur = self.thinking_blocks.setdefault(bidx, {"type": blk.get("type", "thinking"), "thinking": ""})
+                if blk.get("thinking"):
+                    cur["thinking"] = cur.get("thinking", "") + str(blk["thinking"])
+                if blk.get("signature"):
+                    cur["signature"] = blk["signature"]
+
+        tcs = getattr(delta, "tool_calls", None) or []
+        for tc in tcs:
+            tidx = int(getattr(tc, "index", 0) or 0)
+            entry = self.tool_calls.setdefault(
+                tidx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            tc_id = getattr(tc, "id", None)
+            if tc_id:
+                entry["id"] = tc_id
+            tc_extra = getattr(tc, "model_extra", None) or {}
+            if isinstance(tc_extra, dict) and tc_extra.get("extra_content"):
+                entry["extra_content"] = tc_extra["extra_content"]
+            fn = getattr(tc, "function", None)
+            if fn is not None:
+                fn_name = getattr(fn, "name", None)
+                if fn_name:
+                    entry["function"]["name"] += fn_name
+                fn_args = getattr(fn, "arguments", None)
+                if fn_args:
+                    entry["function"]["arguments"] += fn_args
+                fn_extra = getattr(fn, "model_extra", None) or {}
+                if isinstance(fn_extra, dict) and fn_extra:
+                    ef = entry["function"].setdefault("extra_fields", {})
+                    ef.update(fn_extra)
+        return text_added
+
+    def build(self) -> LLMReply:
+        tcs = [self.tool_calls[i] for i in sorted(self.tool_calls)]
+        tbs = [self.thinking_blocks[i] for i in sorted(self.thinking_blocks)]
+        return LLMReply(
+            content="".join(self.content_parts),
+            reasoning_content="".join(self.reasoning_parts),
+            thinking_blocks=tbs,
+            tool_calls=tcs,
+            extra_content=self.extra_content,
+            finish_reason=self.finish_reason,
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_read_tokens=self.cache_read_tokens,
+        )
+
+
+def _error_status_and_msg(exc: Exception) -> tuple[int | None, str]:
+    status = getattr(exc, "status_code", None)
+    return status, str(exc).lower()
+
+
+def _is_retryable_llm_error(exc: Exception, status: int | None) -> bool:
+    if status in (408, 409, 429) or (status is not None and status >= 500):
+        return True
+    if status is not None:
+        return False
+    return isinstance(
+        exc,
+        (
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+            openai.RateLimitError,
+            openai.InternalServerError,
+            httpx.HTTPError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    )
+
+
+def _parse_context_limit_from_error(msg: str) -> int | None:
+    m = re.search(r"maximum context length is (\d+)|context window[^\d]*(\d+)|exceeds? limit[^\d]*(\d+)", msg)
+    if not m:
+        return None
+    for g in m.groups():
+        if g and int(g) >= 8000:
+            return int(g)
+    return None
+
+
+def find_safe_compact_cut(messages: list[dict[str, Any]], keep_recent: int = DEFAULT_KEEP_RECENT_RESULTS) -> int:
+    """Find largest cut index >= 2 so `messages[cut:]` keeps >= keep_recent items without splitting tool batches."""
+    if len(messages) <= 4:
+        return len(messages)
+    target = max(2, len(messages) - max(4, keep_recent))
+    # Walk forward/backward to land strictly on a non-tool message (not tool role, nor orphan tool reply).
+    while target > 2 and target < len(messages) and messages[target].get("role") == "tool":
+        target -= 1
+    if target <= 2:
+        return 2
+    # Never cut right after an assistant message containing tool_calls without keeping its tool replies.
+    prev = messages[target - 1]
+    if prev.get("role") == "assistant" and prev.get("tool_calls"):
+        target -= 1
+    return max(2, target)
+
+
+class MCPHub:
+    """Connects to task MCP servers and serves direct tools or `mcp_find`/`mcp_call`."""
+
+    def __init__(self, session: taskbridge.Session) -> None:
+        self.session = session
+        self.clients: dict[str, taskbridge.MCPClient] = {}
+        self.schemas_by_server: dict[str, list[dict[str, Any]]] = {}
+        self.direct_tools: list[dict[str, Any]] = []
+        self.direct_mode = True
+
+    async def connect_all(self) -> int:
+        servers = getattr(self.session, "mcp_servers", None) or []
+        all_prefixed: list[dict[str, Any]] = []
+        for srv in servers:
+            name = str(srv.get("name") or "mcp").strip()
+            url = str(srv.get("url") or "").strip()
+            if not url:
+                continue
+            client = taskbridge.MCPClient(self.session, url)
+            try:
+                await client.initialize()
+                tools = await client.list_tools()
+            except Exception as exc:
+                await self.session.log(f"MCP init failed for {name}: {type(exc).__name__}: {exc}")
+                continue
+            self.clients[name] = client
+            srv_list: list[dict[str, Any]] = []
+            for t in tools:
+                tname = t.get("name") or ""
+                if not tname:
+                    continue
+                schema = {
+                    "type": "function",
+                    "function": {
+                        "name": f"mcp_{name}__{tname}",
+                        "description": (t.get("description") or "")[:400],
+                        "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
+                    },
+                }
+                srv_list.append({"name": tname, "description": t.get("description") or "", "schema": schema})
+                all_prefixed.append(schema)
+            self.schemas_by_server[name] = srv_list
+
+        serialized_len = len(json.dumps(all_prefixed)) if all_prefixed else 0
+        if all_prefixed and (len(all_prefixed) + 12 > MAX_TOOLS or serialized_len > DIRECT_MCP_CHARS):
+            self.direct_mode = False
+            self.direct_tools = [MCP_FIND_SCHEMA, MCP_CALL_SCHEMA]
+        else:
+            self.direct_mode = True
+            self.direct_tools = all_prefixed
+        return len(self.clients)
+
+    def find_tools(self, query: str, server: str | None = None) -> str:
+        q = (query or "").strip().lower()
+        hits: list[dict[str, Any]] = []
+        for sname, items in self.schemas_by_server.items():
+            if server and sname != server:
+                continue
+            for it in items:
+                blob = f"{sname} {it['name']} {it['description']}".lower()
+                if not q or q in blob:
+                    hits.append({
+                        "server": sname,
+                        "tool": it["name"],
+                        "description": it["description"][:250],
+                        "parameters": it["schema"]["function"]["parameters"],
+                    })
+                    if len(hits) >= 25:
+                        break
+        return json.dumps({"ok": True, "matches": hits})
+
+    async def call_mcp(self, full_or_server: str, tool: str | None, args: dict[str, Any]) -> str:
+        if tool is None:
+            m = re.match(r"^mcp_([^_]+(?:_[^_]+)*)__(.+)$", full_or_server)
+            if not m:
+                return json.dumps({"ok": False, "error": f"invalid direct MCP tool name: {full_or_server}"})
+            server_name, tool_name = m.group(1), m.group(2)
+        else:
+            server_name, tool_name = full_or_server, tool
+        client = self.clients.get(server_name)
+        if client is None:
+            return json.dumps({"ok": False, "error": f"unknown MCP server: {server_name}"})
+        try:
+            res = await client.call_tool(tool_name, args or {})
+            return json.dumps(res)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"MCP error: {type(exc).__name__}: {exc}"})
+
+
+class EngineeringAgent:
+    """Orchestrates worker loop, modular tools, compaction, PE gate, and LLM resilience."""
+
+    def __init__(
+        self,
+        session: taskbridge.Session,
+        cfg: HarnessConfig,
+        client: openai.AsyncOpenAI | None = None,
+    ) -> None:
+        self.session = session
+        self.cfg = cfg
+        if client is not None:
+            self.client = client
+            self._owns_client = False
+        else:
+            http_client = httpx.AsyncClient(
+                trust_env=True,
+                timeout=httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=300.0),
+            )
+            self.client = openai.AsyncOpenAI(
+                base_url=cfg.base_url or None,
+                api_key=cfg.api_key or "no-key",
+                http_client=http_client,
+                max_retries=0,
+            )
+            self._owns_client = True
+
+        self.ledger = FactLedger() if cfg.enable_ledger else None
+        self.mcp = MCPHub(session)
+        self.baseline_snapshot: dict[str, dict[str, int]] = {}
+        self.compact_at_tokens = default_compact_at(cfg.model)
+        self.max_tokens_cap: int | None = None
+        self.effort_override: str | None = "DEFAULT"
+        self.use_legacy_max_tokens = False
+        self.use_responses_api = False
+        self.cache_runtime_enabled = cfg.enable_cache
+        self.vision_runtime_disabled = not is_vision_capable(cfg.model)
+        self.total_budget_sec = session.time_left()
+        self.turns = 0
+        self.t_start = time.monotonic()
+
+    async def close(self) -> None:
+        if self._owns_client:
+            try:
+                await self.client.close()
+            except Exception:
+                pass
+
+    def _effective_margin(self) -> float:
+        if self.total_budget_sec is None:
+            return float(self.cfg.finish_margin_sec)
+        return float(min(self.cfg.finish_margin_sec, max(5.0, self.total_budget_sec / 4.0)))
+
+    def usable_time_left(self) -> float | None:
+        rem = self.session.time_left()
+        if rem is None:
+            return None
+        return max(0.0, rem - self._effective_margin())
+
+    def exec_timeout(self, requested: int | None = None) -> int:
+        req = int(requested or 120)
+        capped = max(1, min(600, req))
+        usable = self.usable_time_left()
+        if usable is not None:
+            return max(1, min(capped, int(usable)))
+        return capped
+
+    def worker_tools(self) -> list[dict[str, Any]]:
+        tools = list(BASE_TOOLS)
+        if self.cfg.enable_vision and not self.vision_runtime_disabled:
+            tools.extend([VIEW_IMAGE_SCHEMA, VIEW_PDF_SCHEMA])
+        if self.cfg.enable_ledger:
+            tools.append(MANAGE_FACTS_LIST_SCHEMA)
+        tools.extend(self.mcp.direct_tools)
+        return tools
+
+    def pe_tools(self) -> list[dict[str, Any]]:
+        read_schema = next(t for t in BASE_TOOLS if t["function"]["name"] == "read_file")
+        tools: list[dict[str, Any]] = [read_schema]
+        if self.cfg.enable_vision and not self.vision_runtime_disabled:
+            tools.extend([VIEW_IMAGE_SCHEMA, VIEW_PDF_SCHEMA])
+        if self.cfg.enable_ledger:
+            tools.append(MANAGE_FACTS_LIST_SCHEMA)
+        tools.extend(filter_readonly_mcp_tools(self.mcp.direct_tools))
+        return tools
+
+    async def _stream_chat_once(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        update_final: bool = True,
+    ) -> LLMReply:
+        kwargs = build_chat_kwargs(
+            self.cfg.model,
+            messages,
+            tools,
+            enable_cache=self.cache_runtime_enabled,
+            max_tokens_cap=self.max_tokens_cap,
+            effort_override=self.effort_override,
+            use_legacy_max_tokens=self.use_legacy_max_tokens,
+        )
+        acc = _DeltaAccumulator()
+        stream = await self.client.chat.completions.create(**kwargs)
+        async for chunk in stream:
+            added = acc.feed(chunk)
+            if update_final and added:
+                cur = "".join(acc.content_parts).strip()
+                if cur:
+                    self.session.final_message = cur[-4000:]
+        return acc.build()
+
+    async def _stream_responses_once(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        update_final: bool = True,
+    ) -> LLMReply:
+        instructions, items = to_responses_input(messages)
+        kwargs: dict[str, Any] = {
+            "model": self.cfg.model,
+            "input": items,
+            "stream": True,
+        }
+        if instructions:
+            kwargs["instructions"] = instructions
+        if tools:
+            kwargs["tools"] = [
+                {
+                    "type": "function",
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "parameters": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+            ]
+        reply = LLMReply()
+        calls_by_item_id: dict[str, dict[str, Any]] = {}
+        stream = await self.client.responses.create(**kwargs)
+        async for ev in stream:
+            etype = getattr(ev, "type", "")
+            if etype == "response.output_text.delta":
+                delta = getattr(ev, "delta", "") or ""
+                reply.content += delta
+                if update_final and delta:
+                    self.session.final_message = reply.content.strip()[-4000:]
+            elif etype == "response.output_item.added":
+                item = getattr(ev, "item", None)
+                if item and getattr(item, "type", "") == "function_call":
+                    item_id = getattr(item, "id", "") or ""
+                    call_id = getattr(item, "call_id", None) or item_id
+                    key = item_id or call_id
+                    calls_by_item_id[key] = {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": getattr(item, "name", "") or "", "arguments": ""},
+                    }
+            elif etype == "response.function_call_arguments.delta":
+                key = getattr(ev, "item_id", "") or getattr(ev, "call_id", "") or ""
+                if key in calls_by_item_id:
+                    calls_by_item_id[key]["function"]["arguments"] += getattr(ev, "delta", "") or ""
+            elif etype == "response.completed":
+                resp = getattr(ev, "response", None)
+                usage = getattr(resp, "usage", None) if resp else None
+                if usage:
+                    reply.input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+                    reply.output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+                reply.finish_reason = "stop"
+        reply.tool_calls = list(calls_by_item_id.values())
+        return reply
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        *,
+        role_label: str = "worker",
+        update_final: bool = True,
+    ) -> LLMReply:
+        """Execute LLM request with retry waits, 400 `remedy()`, and Responses fallback."""
+        last_exc: Exception | None = None
+        for attempt in range(len(RETRY_WAITS) + 2):
+            usable = self.usable_time_left()
+            if usable is not None and usable <= 1.0 and role_label != "wrapup":
+                raise TimeoutError("Deadline margin reached before LLM call")
+
+            try:
+                if self.use_responses_api:
+                    reply = await self._stream_responses_once(messages, tools, update_final=update_final)
+                else:
+                    reply = await self._stream_chat_once(messages, tools, update_final=update_final)
+
+                await self.session.usage(
+                    self.cfg.model,
+                    input_tokens=reply.input_tokens,
+                    output_tokens=reply.output_tokens,
+                    cache_read_tokens=reply.cache_read_tokens,
+                )
+                return reply
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                status, msg = _error_status_and_msg(exc)
+                # Reactive 400 recovery (`remedy()`)
+                if status in (400, 404, 422):
+                    if ("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api):
+                        self.use_responses_api = True
+                        continue
+                    if any(k in msg for k in ("image_url", "image", "multimodal", "vision")) and strip_all_images(messages) > 0:
+                        self.vision_runtime_disabled = True
+                        await self.session.log("Disabled vision images after endpoint 400 image rejection")
+                        continue
+                    if "cache_control" in msg and self.cache_runtime_enabled:
+                        self.cache_runtime_enabled = False
+                        continue
+                    if "max_completion_tokens" in msg and not self.use_legacy_max_tokens:
+                        self.use_legacy_max_tokens = True
+                        continue
+                    if "reasoning_effort" in msg and self.effort_override != "NONE":
+                        self.effort_override = "high" if self.effort_override == "DEFAULT" else "NONE"
+                        continue
+                    if any(k in msg for k in ("context", "token", "too long", "maximum")):
+                        parsed_lim = _parse_context_limit_from_error(msg)
+                        if parsed_lim:
+                            self.compact_at_tokens = min(self.compact_at_tokens, int(parsed_lim * 0.72))
+                        if self.max_tokens_cap is None or self.max_tokens_cap > 8192:
+                            self.max_tokens_cap = 8192
+                        else:
+                            await self.compact(messages, force=True)
+                        continue
+                    raise
+
+                # Transient retry (408, 409, 429, 5xx, network/stream drops)
+                if _is_retryable_llm_error(exc, status) and attempt < len(RETRY_WAITS):
+                    wait = RETRY_WAITS[attempt]
+                    rem = self.usable_time_left()
+                    if rem is not None:
+                        if rem <= 2.0:
+                            break
+                        wait = min(wait, max(0.5, rem - 1.0))
+                    await self.session.log(f"LLM transient error ({type(exc).__name__}); retrying in {wait:.1f}s")
+                    await asyncio.sleep(wait)
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def compact(self, messages: list[dict[str, Any]], force: bool = False) -> bool:
+        """Compact older turn history at safe tool boundaries while injecting ledger summary."""
+        est = estimate_tokens(messages)
+        if not force and est < self.compact_at_tokens:
+            return False
+
+        # First evict excess live image_url payloads cleanly.
+        prune_old_images(messages, max_images=min(2, self.cfg.max_images))
+        cut = find_safe_compact_cut(messages, keep_recent=self.cfg.keep_recent_results)
+        if cut <= 2:
+            # Emergency unread tool truncation if single block dominates.
+            for m in messages[2:]:
+                if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 4000:
+                    m["content"] = clip(m["content"], 4000)
+            return True
+
+        head = messages[:2]
+        dropped = messages[2:cut]
+        tail = messages[cut:]
+
+        summary_text = ""
+        try:
+            usable = self.usable_time_left()
+            if usable is None or usable > 20.0:
+                sum_msgs = [
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {"role": "user", "content": clip(json.dumps(dropped, default=str), 48_000)},
+                ]
+                sum_reply = await self.complete(sum_msgs, tools=None, role_label="compact", update_final=False)
+                summary_text = (sum_reply.content or "").strip()
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:
+            summary_text = f"[Compacted {len(dropped)} earlier messages to fit context window.]"
+
+        ledger_block = self.ledger.render_compact(max_chars=4000) if self.ledger is not None else ""
+        parts = ["<compacted_context>", summary_text or "[Prior turns compacted]"]
+        if ledger_block:
+            parts.append(ledger_block)
+        parts.append("</compacted_context>")
+        bridge_msg = {"role": "user", "content": "\n\n".join(parts)}
+        messages[:] = [*head, bridge_msg, *tail]
+        return True
+
+    async def run_tool(
+        self,
+        name: str,
+        raw_args: str,
+        *,
+        readonly_mode: bool = False,
+    ) -> tuple[str, PendingImage | None]:
+        """Dispatch tool call cleanly and safely clip large outputs."""
+        try:
+            args = json.loads(raw_args) if raw_args else {}
+            if not isinstance(args, dict):
+                args = {}
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"invalid tool JSON arguments: {exc}"}), None
+
+        if readonly_mode and name in ("bash", "write_file", "edit_file", "mcp_call"):
+            return json.dumps({"ok": False, "error": f"tool {name!r} forbidden in read-only PE review mode"}), None
+
+        if name == "bash":
+            cmd = str(args.get("command") or "")
+            tmo = self.exec_timeout(args.get("timeout_sec"))
+            res = await self.session.exec(cmd, timeout_sec=tmo)
+            return clip(json.dumps(res), self.cfg.tool_result_chars), None
+
+        if name == "read_file":
+            path = str(args.get("path") or "").strip()
+            offset = max(1, int(args.get("offset") or 1))
+            limit = max(1, min(1000, int(args.get("limit") or 250)))
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                return json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."}), None
+            if ext == ".pdf":
+                return json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."}), None
+            try:
+                raw = await self.session.read_file(path)
+                if b"\x00" in raw[:4096]:
+                    return json.dumps({"ok": False, "error": f"Binary file ({len(raw)} bytes); inspect via bash python3."}), None
+                lines = raw.decode("utf-8", "replace").splitlines()
+                sliced = lines[offset - 1 : offset - 1 + limit]
+                numbered = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sliced))
+                return clip(
+                    f"Showing lines {offset}-{offset + len(sliced) - 1} of {len(lines)}:\n{numbered}",
+                    self.cfg.tool_result_chars,
+                ), None
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
+
+        if name == "write_file":
+            path = str(args.get("path") or "").strip()
+            content = str(args.get("content") or "")
+            try:
+                n = await self.session.write_file(path, content)
+                return json.dumps({"ok": True, "path": path, "bytes_written": n}), None
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
+
+        if name == "edit_file":
+            path = str(args.get("path") or "").strip()
+            old_t = str(args.get("old_text") or "")
+            new_t = str(args.get("new_text") or "")
+            try:
+                raw = await self.session.read_file(path)
+                txt = raw.decode("utf-8", "replace")
+                cnt = txt.count(old_t)
+                if cnt == 0:
+                    return json.dumps({"ok": False, "error": "old_text not found in file"}), None
+                if cnt > 1:
+                    return json.dumps({"ok": False, "error": f"old_text matched {cnt} times; include context"}), None
+                updated = txt.replace(old_t, new_t, 1)
+                n = await self.session.write_file(path, updated)
+                return json.dumps({"ok": True, "path": path, "bytes_written": n}), None
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
+
+        if name == "view_image":
+            if self.vision_runtime_disabled or not self.cfg.enable_vision:
+                return json.dumps({"ok": False, "error": "vision disabled or unsupported by current model"}), None
+            return await inspect_image_tool(self.session, args, timeout_sec=min(45, self.exec_timeout(45)))
+
+        if name == "view_pdf":
+            if self.vision_runtime_disabled or not self.cfg.enable_vision:
+                return json.dumps({"ok": False, "error": "vision disabled or unsupported by current model"}), None
+            return await inspect_pdf_tool(self.session, args, timeout_sec=min(60, self.exec_timeout(60)))
+
+        if name == "manage_facts":
+            if self.ledger is None:
+                return json.dumps({"ok": False, "error": "facts ledger disabled"}), None
+            if readonly_mode and str(args.get("action") or "").lower() != "list":
+                return json.dumps({"ok": False, "error": "read-only PE mode allows manage_facts(action='list') only"}), None
+            return self.ledger.handle(args), None
+
+        if name == "mcp_find":
+            return clip(self.mcp.find_tools(args.get("query", ""), args.get("server")), self.cfg.tool_result_chars), None
+
+        if name == "mcp_call":
+            out = await self.mcp.call_mcp(str(args.get("server") or ""), str(args.get("tool") or ""), args.get("arguments") or {})
+            return clip(out, self.cfg.tool_result_chars), None
+
+        if name.startswith("mcp_"):
+            out = await self.mcp.call_mcp(name, None, args)
+            return clip(out, self.cfg.tool_result_chars), None
+
+        return json.dumps({"ok": False, "error": f"unknown tool: {name}"}), None
+
+    async def _run_layer2_pe_review(
+        self,
+        task_instruction: str,
+        changed_paths: list[str],
+        worker_summary: str,
+    ) -> tuple[bool, list[str]]:
+        """Execute bounded, fresh-context, read-only Layer 2 PE Audit."""
+        ledger_dump = self.ledger.render_compact(max_chars=3500) if self.ledger else "(none)"
+        brief = (
+            f"## Original Engineering Task\n{task_instruction}\n\n"
+            f"## Newly Created / Modified Files\n{json.dumps(changed_paths, indent=2)}\n\n"
+            f"{ledger_dump}\n\n"
+            f"## Worker Claimed Final Summary\n{worker_summary}\n\n"
+            "Inspect actual files on disk and return `PASS` or `FAIL:` with concrete actionable fixes."
+        )
+        pe_msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": PE_SYSTEM_PROMPT},
+            {"role": "user", "content": brief},
+        ]
+        pe_tool_schemas = self.pe_tools()
+
+        for pe_turn in range(self.cfg.pe_max_turns):
+            usable = self.usable_time_left()
+            if usable is not None and usable <= 30.0:
+                return True, []
+            reply = await self.complete(pe_msgs, pe_tool_schemas, role_label="pe", update_final=False)
+            self.turns += 1
+            await emit_telem(
+                self.session,
+                "turn",
+                idx=self.turns,
+                role="pe",
+                prompt_tok=reply.input_tokens,
+                comp_tok=reply.output_tokens,
+                cached_tok=reply.cache_read_tokens,
+                tools=",".join((t.get("function") or {}).get("name", "") for t in reply.tool_calls) or "none",
+            )
+            pe_msgs.append(reply.to_assistant_message())
+            if not reply.tool_calls:
+                return parse_pe_verdict(reply.content)
+
+            pending_imgs: list[PendingImage] = []
+            for tc in reply.tool_calls:
+                fn = tc.get("function") or {}
+                out_txt, img = await self.run_tool(fn.get("name", ""), fn.get("arguments", ""), readonly_mode=True)
+                pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
+                if img is not None:
+                    pending_imgs.append(img)
+            if pending_imgs:
+                content_arr: list[dict[str, Any]] = []
+                for im in pending_imgs:
+                    content_arr.append({"type": "text", "text": im.label})
+                    content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
+                pe_msgs.append({"role": "user", "content": content_arr})
+                prune_old_images(pe_msgs, max_images=self.cfg.max_images)
+
+        return True, []
+
+    async def solve(self) -> str:
+        """Execute full engineering solve lifecycle inside task session."""
+        mcp_count = await self.mcp.connect_all()
+        await emit_telem(
+            self.session,
+            "start",
+            model=self.cfg.model or "unset",
+            flags=self.cfg.flags_slug(),
+            mcp_count=mcp_count,
+        )
+
+        # Pillar 4: Stage task-side eng_helpers.py
+        if self.cfg.enable_sandbox:
+            try:
+                await stage_eng_helpers(self.session)
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                await self.session.log(f"eng_helpers stage warning: {exc}")
+
+        # Pillar 1: Stdlib manifest pre-indexer (also builds baseline snapshot for L1 diff)
+        manifest_text = ""
+        if self.cfg.enable_manifest:
+            mtmo = self.exec_timeout(90)
+            manifest_text, self.baseline_snapshot, mstats = await build_workspace_manifest(self.session, timeout_sec=mtmo)
+            if mstats.get("ok"):
+                await emit_telem(
+                    self.session,
+                    "manifest",
+                    files=mstats["files"],
+                    pdfs=mstats["pdfs"],
+                    xlsx=mstats["xlsx"],
+                    cad=mstats["cad"],
+                    warnings=mstats["warnings"],
+                    ms=mstats["ms"],
+                )
+            else:
+                await emit_telem(self.session, "manifest", ok="false", err=mstats.get("error", "failed"))
+
+        sys_text = SYSTEM_PROMPT + (SANDBOX_PROMPT_NOTE if self.cfg.enable_sandbox else "")
+        user_text = self.session.instruction
+        if manifest_text:
+            user_text = f"{user_text}\n\n{manifest_text}"
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_text},
+            {"role": "user", "content": user_text},
+        ]
+
+        l1_retries = 0
+        pe_reviews_done = 0
+        backed_up = False
+        end_reason = "completed"
+        last_summary = "No verified output generated yet."
+
+        try:
+            while True:
+                usable = self.usable_time_left()
+                if usable is not None and usable <= 1.0:
+                    end_reason = "deadline"
+                    break
+
+                await self.compact(messages, force=False)
+                tools = self.worker_tools()
+
+                try:
+                    reply = await self.complete(messages, tools, role_label="worker", update_final=True)
+                except TimeoutError:
+                    end_reason = "deadline"
+                    break
+
+                self.turns += 1
+                await emit_telem(
+                    self.session,
+                    "turn",
+                    idx=self.turns,
+                    role="worker",
+                    prompt_tok=reply.input_tokens,
+                    comp_tok=reply.output_tokens,
+                    cached_tok=reply.cache_read_tokens,
+                    tools=",".join((t.get("function") or {}).get("name", "") for t in reply.tool_calls) or "none",
+                )
+                messages.append(reply.to_assistant_message())
+                if reply.content and reply.content.strip():
+                    last_summary = reply.content.strip()
+                    self.session.final_message = last_summary[-4000:]
+
+                if reply.tool_calls:
+                    pending_imgs: list[PendingImage] = []
+                    for tc in reply.tool_calls:
+                        fn = tc.get("function") or {}
+                        out_txt, img = await self.run_tool(fn.get("name", ""), fn.get("arguments", ""), readonly_mode=False)
+                        messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
+                        if img is not None:
+                            pending_imgs.append(img)
+                    if pending_imgs:
+                        content_arr: list[dict[str, Any]] = []
+                        for im in pending_imgs:
+                            content_arr.append({"type": "text", "text": im.label})
+                            content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
+                        messages.append({"role": "user", "content": content_arr})
+                        prune_old_images(messages, max_images=self.cfg.max_images)
+                    continue
+
+                # Model ended turn without tool calls. First catch length cutoff / empty reply.
+                if reply.finish_reason == "length" or not (reply.content or "").strip():
+                    messages.append({"role": "user", "content": "Continue completing the task and verify all deliverables."})
+                    continue
+
+                # Pillar 5 Closing Gate (L1 + optional L2)
+                if self.cfg.enable_pe_mode == "0":
+                    end_reason = "completed"
+                    break
+
+                usable = self.usable_time_left()
+                if usable is not None and usable <= 25.0:
+                    end_reason = "deadline"
+                    break
+
+                # Layer 1 deterministic audit
+                l1_tmo = max(5, min(30, int(usable) - 2)) if usable is not None else 30
+                l1_ok, l1_issues, changed_paths = await run_layer1_audit(
+                    self.session,
+                    self.baseline_snapshot,
+                    self.ledger,
+                    timeout_sec=l1_tmo,
+                )
+                await emit_telem(self.session, "gate_l1", **{"pass": l1_ok, "issues": len(l1_issues)})
+                if not l1_ok:
+                    if l1_retries < self.cfg.max_l1_retries:
+                        l1_retries += 1
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Layer 1 verification detected issues in your deliverables/constraints:\n"
+                                + "\n".join(f"- {it}" for it in l1_issues)
+                                + "\nFix each issue cleanly and re-verify before finishing."
+                            ),
+                        })
+                        continue
+                    end_reason = "l1_max_retries"
+                    break
+
+                # Layer 2 fresh-context read-only PE audit (strictly bounded by budget & max reviews)
+                if self.cfg.enable_pe_mode == "1" and pe_reviews_done < self.cfg.max_pe_reviews:
+                    rem = self.session.time_left()
+                    if rem is None or rem > self.cfg.pe_cutoff_sec:
+                        pe_reviews_done += 1
+                        copied = await backup_deliverables(self.session, changed_paths, timeout_sec=min(20, l1_tmo))
+                        if copied:
+                            backed_up = True
+                        pe_ok, pe_issues = await self._run_layer2_pe_review(
+                            self.session.instruction,
+                            changed_paths,
+                            last_summary,
+                        )
+                        await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=("PASS" if pe_ok else "FAIL"))
+                        if not pe_ok:
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "Independent PE Audit identified discrepancies to resolve:\n"
+                                    + "\n".join(f"- {it}" for it in pe_issues)
+                                    + "\nResolve only the verified issues cleanly without breaking passing outputs."
+                                ),
+                            })
+                            continue
+
+                end_reason = "completed"
+                break
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception:
+            wall = round(time.monotonic() - self.t_start, 2)
+            await emit_telem(self.session, "end", reason="error", total_turns=self.turns, wall_sec=wall)
+            raise
+
+        # Restore backup if a deadline interrupted mid-repair leaving a 0-byte deliverable.
+        if backed_up:
+            try:
+                restored = await restore_zero_byte_deliverables(self.session, timeout_sec=15)
+                if restored:
+                    await self.session.log(f"Restored pre-repair deliverables: {restored}")
+            except Exception:
+                pass
+
+        wall = round(time.monotonic() - self.t_start, 2)
+        await emit_telem(self.session, "end", reason=end_reason, total_turns=self.turns, wall_sec=wall)
+        return self.session.final_message or last_summary
+
+
+async def run_session(session: taskbridge.Session) -> str:
+    """Entry coroutine invoked by serve.py / taskbridge.run(solve)."""
+    cfg = HarnessConfig.from_env()
+    agent = EngineeringAgent(session, cfg)
+    try:
+        return await agent.solve()
+    finally:
+        await agent.close()

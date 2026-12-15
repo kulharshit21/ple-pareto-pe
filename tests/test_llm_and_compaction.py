@@ -1,0 +1,232 @@
+"""Tests for multi-provider kwargs, SSE delta merging, Responses API, 400 remedy, and compaction."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import types
+import unittest
+from pathlib import Path
+
+HARNESS_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HARNESS_ROOT))
+
+import harness  # noqa: E402
+
+
+class _FakeSession:
+    def __init__(self, instruction: str = "Test task", workdir: str = "/tmp", time_sec: float | None = 3600.0) -> None:
+        self.instruction = instruction
+        self.workdir = workdir
+        self.limits = {"agent_timeout_sec": time_sec, "exec_timeout_sec": 600, "max_output_bytes": 100000, "max_write_bytes": 10000000}
+        self.mcp_servers = []
+        self.final_message = ""
+        self._rem = time_sec
+        self.logs: list[str] = []
+        self.usages: list[tuple[str, int, int, int]] = []
+
+    def time_left(self) -> float | None:
+        return self._rem
+
+    async def log(self, text: str) -> None:
+        self.logs.append(text)
+
+    async def usage(self, model: str, input_tokens: int = 0, output_tokens: int = 0, cache_read_tokens: int = 0) -> None:
+        self.usages.append((model, input_tokens, output_tokens, cache_read_tokens))
+
+
+class _BadRequestError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class TestLLMAndCompaction(unittest.TestCase):
+    def test_model_parameter_constraints(self) -> None:
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+
+        # Gemini 4: max effort coerced to 'high', <= 65536 tokens, never thinkingBudget
+        g_kw = harness.build_chat_kwargs("google-cloud/gemini-4-argon", msgs, None, enable_cache=True)
+        self.assertEqual(g_kw["reasoning_effort"], "high")
+        self.assertEqual(g_kw["max_completion_tokens"], 65536)
+        self.assertNotIn("thinkingBudget", g_kw)
+        self.assertNotIn("temperature", g_kw)
+
+        # Claude Opus 5.5: max_tokens=32000, no temperature/top_p/top_k/budget_tokens, cache breakpoints set
+        c_kw = harness.build_chat_kwargs(
+            "google-cloud/claude-opus-5-5",
+            msgs,
+            harness.BASE_TOOLS,
+            enable_cache=True,
+        )
+        self.assertEqual(c_kw["max_tokens"], 32000)
+        self.assertEqual(c_kw["reasoning_effort"], "max")
+        self.assertEqual(c_kw["tool_choice"], "auto")
+        for forbidden in ("temperature", "top_p", "top_k", "budget_tokens", "thinking"):
+            self.assertNotIn(forbidden, c_kw)
+        self.assertEqual(c_kw["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(c_kw["messages"][1]["content"][0]["cache_control"], {"type": "ephemeral"})
+
+        # Cache disabled check
+        nc_kw = harness.build_chat_kwargs("google-cloud/claude-opus-5-5", msgs, None, enable_cache=False)
+        self.assertIsInstance(nc_kw["messages"][0]["content"], str)
+
+    def test_sse_delta_accumulator_thinking_and_gemini_extra(self) -> None:
+        acc = harness._DeltaAccumulator()
+        c1 = types.SimpleNamespace(
+            usage=None,
+            choices=[types.SimpleNamespace(
+                finish_reason=None,
+                delta=types.SimpleNamespace(
+                    content="Check ",
+                    reasoning_content="step 1",
+                    model_extra={
+                        "extra_content": {"google": {"thought_signature": "sig_g"}},
+                        "thinking_blocks": [{"index": 0, "type": "thinking", "thinking": "abc", "signature": "sig_c"}],
+                    },
+                    tool_calls=[types.SimpleNamespace(
+                        index=0,
+                        id="tc_1",
+                        model_extra={"extra_content": {"sig": "tc_sig"}},
+                        function=types.SimpleNamespace(name="ba", arguments='{"com', model_extra={"thought": "x"}),
+                    )],
+                ),
+            )],
+        )
+        c2 = types.SimpleNamespace(
+            usage=types.SimpleNamespace(prompt_tokens=90, completion_tokens=15, prompt_tokens_details=types.SimpleNamespace(cached_tokens=30)),
+            choices=[types.SimpleNamespace(
+                finish_reason="tool_calls",
+                delta=types.SimpleNamespace(
+                    content="done",
+                    reasoning_content="",
+                    model_extra={},
+                    tool_calls=[types.SimpleNamespace(
+                        index=0,
+                        id=None,
+                        model_extra={},
+                        function=types.SimpleNamespace(name="sh", arguments='mand":"ls"}', model_extra={}),
+                    )],
+                ),
+            )],
+        )
+        acc.feed(c1)
+        acc.feed(c2)
+        rep = acc.build()
+        msg = rep.to_assistant_message()
+        self.assertEqual(msg["content"], "Check done")
+        self.assertEqual(msg["tool_calls"][0]["function"]["name"], "bash")
+        self.assertEqual(msg["tool_calls"][0]["function"]["arguments"], '{"command":"ls"}')
+        self.assertEqual(msg["tool_calls"][0]["extra_content"], {"sig": "tc_sig"})
+        self.assertEqual(msg["tool_calls"][0]["function"]["extra_fields"], {"thought": "x"})
+        self.assertEqual(msg["thinking_blocks"][0]["signature"], "sig_c")
+        self.assertEqual(rep.cache_read_tokens, 30)
+
+    def test_signed_thinking_blocks_filter(self) -> None:
+        filtered = harness.signed_thinking_blocks([
+            {"type": "thinking", "thinking": "unsigned"},
+            {"type": "thinking", "thinking": "signed", "signature": "sig123"},
+        ])
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["signature"], "sig123")
+
+    def test_compaction_preserves_tool_pairs_and_excludes_b64_tokens(self) -> None:
+        img_msg = {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + ("A" * 2_000_000)}}],
+        }
+        tok = harness.estimate_message_tokens(img_msg)
+        self.assertLess(tok, 2000)
+
+        msgs = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "r1"},
+            {"role": "assistant", "content": "mid"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "2", "content": "r2"},
+            {"role": "assistant", "content": "tail"},
+        ]
+        cut = harness.find_safe_compact_cut(msgs, keep_recent=3)
+        # Keep_recent=3 -> target=5 which is assistant(tool_calls id='2'), safe non-orphan cut
+        self.assertNotEqual(msgs[cut].get("role"), "tool")
+
+    def test_remedy_image_rejection_and_responses_fallback(self) -> None:
+        async def _run() -> None:
+            sess = _FakeSession()
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://mock/v1",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=True,
+                enable_vision=True,
+                enable_sandbox=False,
+                enable_pe_mode="0",
+                enable_cache=True,
+                max_pe_reviews=1,
+                max_l1_retries=2,
+                pe_max_turns=4,
+                tool_result_chars=30000,
+                keep_recent_results=12,
+                max_images=3,
+                finish_margin_sec=180,
+                pe_cutoff_sec=600,
+            )
+
+            async def _resp_stream():
+                yield types.SimpleNamespace(type="response.output_text.delta", delta="Via responses ")
+                yield types.SimpleNamespace(type="response.output_item.added", item=types.SimpleNamespace(type="function_call", id="fc_9", call_id="call_9", name="bash"))
+                yield types.SimpleNamespace(type="response.function_call_arguments.delta", item_id="fc_9", delta='{"command":"pwd"}')
+                yield types.SimpleNamespace(type="response.completed", response=types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=50, output_tokens=12)))
+
+            async def _resp_create(**kwargs):
+                return _resp_stream()
+
+            calls = {"n": 0}
+
+            async def _chat_create(**kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise _BadRequestError(400, "image_url not supported by endpoint")
+                raise _BadRequestError(400, "Please use the Responses API instead of chat completions")
+
+            fake_client = types.SimpleNamespace(
+                chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_create)),
+                responses=types.SimpleNamespace(create=_resp_create),
+                close=lambda: asyncio.sleep(0),
+            )
+            agent = harness.EngineeringAgent(sess, cfg, client=fake_client)
+            agent.ledger.handle({"action": "record", "parameter": "Voltage", "value": "480", "unit": "V"})
+
+            msgs = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "see img"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA==", "detail": "high"}}]},
+            ]
+            rep = await agent.complete(msgs, tools=None, role_label="worker")
+            self.assertTrue(agent.vision_runtime_disabled)
+            self.assertTrue(agent.use_responses_api)
+            self.assertEqual(rep.content, "Via responses ")
+            self.assertEqual(rep.tool_calls[0]["id"], "call_9")
+            self.assertEqual(rep.tool_calls[0]["function"]["arguments"], '{"command":"pwd"}')
+
+            # Compact preserves ledger dump
+            long_msgs = list(msgs) + [
+                {"role": "assistant", "content": "turn1"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "turn2"},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "turn3"},
+                {"role": "user", "content": "u3"},
+            ]
+            agent.cfg.keep_recent_results = 2
+            await agent.compact(long_msgs, force=True)
+            self.assertTrue(any("Voltage = 480 V" in str(m.get("content")) for m in long_msgs))
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,25 @@
+name: ple-pareto-pe
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  PLE_ENABLE_MANIFEST: "1"
+  PLE_ENABLE_LEDGER: "1"
+  PLE_ENABLE_VISION: "1"
+  PLE_ENABLE_SANDBOX: "1"
+  PLE_ENABLE_PE_GATE: "1"
+  PLE_ENABLE_CACHE: "1"
+  PLE_MAX_PE_REVIEWS: "1"
+  PLE_MAX_L1_RETRIES: "2"
+  PLE_PE_MAX_TURNS: "8"
+  PLE_TOOL_RESULT_CHARS: "30000"
+  PLE_KEEP_RECENT_RESULTS: "12"
+  PLE_MAX_IMAGES: "3"
+  PLE_FINISH_MARGIN_SEC: "180"
+  PLE_PE_CUTOFF_SEC: "600"
+  PYTHONDONTWRITEBYTECODE: "1"
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"

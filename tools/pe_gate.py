@@ -1,0 +1,241 @@
+"""Pillar 5: Layer 1 snapshot-diff deliverable auditor & Layer 2 read-only PE reviewer."""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from typing import Any
+
+import taskbridge
+
+from tools.ledger import FactLedger
+from tools.manifest import diff_snapshot
+
+_SNAPSHOT_ONLY_SCRIPT = r"""
+import json, os, time
+t0 = time.monotonic()
+skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "_ple_runtime", "_ple_backup"}
+roots = []
+seen = set()
+for r in (os.getcwd(), "/app", "/filesystem"):
+    if os.path.isdir(r):
+        rp = os.path.realpath(r)
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(r)
+snap = {}
+for root in roots:
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
+        if time.monotonic() - t0 > 10.0 or len(snap) >= 3000:
+            break
+        for fn in fns:
+            if fn.startswith("."):
+                continue
+            p = os.path.join(dp, fn)
+            try:
+                st = os.lstat(p)
+                snap[p] = {"size": int(st.st_size), "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))}
+            except OSError:
+                pass
+print(json.dumps(snap, separators=(",", ":")))
+"""
+
+_L1_CHECK_FILES_SCRIPT = r"""
+import json, os, sys, zipfile
+from xml.etree import ElementTree as ET
+
+paths = json.loads(sys.argv[1])
+err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
+issues = []
+
+for p in paths:
+    if not os.path.isfile(p):
+        continue
+    sz = os.path.getsize(p)
+    if sz == 0:
+        issues.append(f"Empty 0-byte deliverable: {p}")
+        continue
+    ext = os.path.splitext(p)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                for m in zf.namelist():
+                    if m.startswith("xl/worksheets/sheet") and m.endswith(".xml"):
+                        txt = zf.read(m).decode("utf-8", "ignore")
+                        for tok in err_tokens:
+                            if tok in txt:
+                                issues.append(f"Workbook error token {tok} found in {p} ({m})")
+                                break
+        except Exception as exc:
+            issues.append(f"Corrupted workbook {p}: {type(exc).__name__}: {exc}")
+    elif ext == ".docx":
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    issues.append(f"Invalid DOCX (missing word/document.xml): {p}")
+                else:
+                    root = ET.fromstring(zf.read("word/document.xml"))
+                    texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+                    if not texts:
+                        issues.append(f"Empty DOCX document body: {p}")
+        except Exception as exc:
+            issues.append(f"Corrupted DOCX {p}: {type(exc).__name__}: {exc}")
+    elif ext == ".json":
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                json.load(f)
+        except Exception as exc:
+            issues.append(f"Invalid JSON deliverable {p}: {type(exc).__name__}: {exc}")
+
+print(json.dumps({"ok": len(issues) == 0, "issues": issues}))
+"""
+
+READ_ONLY_MCP_NAME_RE = re.compile(
+    r"(?i)^mcp_[a-z0-9_-]+__(?:get|list|read|search|find|query|inspect|describe|fetch|show|check|view)[_-]"
+)
+
+PE_SYSTEM_PROMPT = (
+    "You are a licensed Principal Engineer (PE) performing a strict, independent, READ-ONLY closing audit "
+    "before final task submission.\n"
+    "Verify the task deliverables against every prompt requirement, governing code clause, unit consistency, "
+    "boundary condition, and hard constraint.\n"
+    "Rules:\n"
+    "- Use ONLY your read-only inspection tools (`read_file`, `view_image`/`view_pdf` if available, "
+    "`manage_facts` action='list', and read-only MCP query tools).\n"
+    "- Check actual deliverable files written in the workspace against the prompt's stated requirements.\n"
+    "- Look specifically for unverified numbers, sign/unit flips, missing deliverable sheets/sections, "
+    "empty placeholders, stale revisions relied upon by mistake, or unaddressed safety/code hard constraints.\n"
+    "- Respond starting with `PASS` on the first line ONLY if all requirements and constraints verify cleanly. "
+    "Otherwise start with `FAIL:` followed by a concise numbered list of concrete, actionable discrepancies to fix."
+)
+
+
+def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
+    """Parse PE review response into `(passed, issue_lines)`."""
+    clean = (text or "").strip()
+    if not clean:
+        return True, []
+    first_line = clean.splitlines()[0].strip()
+    if re.match(r"^PASS\b", first_line, flags=re.IGNORECASE):
+        return True, []
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    issues = [ln for ln in lines if not re.match(r"^FAIL\s*:?$", ln, flags=re.IGNORECASE)]
+    return False, (issues[:15] if issues else [clean[:600]])
+
+
+def filter_readonly_mcp_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return subset of MCP tools matching read-only inspection verbs."""
+    ro: list[dict[str, Any]] = []
+    for t in mcp_tools:
+        name = ((t.get("function") or {}).get("name") or "")
+        if READ_ONLY_MCP_NAME_RE.match(name):
+            ro.append(t)
+    return ro
+
+
+async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -> dict[str, dict[str, int]]:
+    """Capture workspace path -> {size, mtime_ns} snapshot in task container."""
+    cmd = "python3 - <<'__PLE_SNAP_EOF__'\n" + _SNAPSHOT_ONLY_SCRIPT + "\n__PLE_SNAP_EOF__\n"
+    res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
+    if not res.get("ok") or res.get("exit_code", 1) != 0:
+        return {}
+    try:
+        return json.loads((res.get("stdout") or "{}").strip().splitlines()[-1])
+    except Exception:
+        return {}
+
+
+async def backup_deliverables(session: taskbridge.Session, paths: list[str], timeout_sec: int = 20) -> list[str]:
+    """Snapshot changed deliverables to `/tmp/_ple_backup` before worker repair rounds."""
+    valid = [p for p in paths if p.startswith("/")][:40]
+    if not valid:
+        return []
+    script = (
+        "import json, os, shutil, sys\n"
+        "dst = '/tmp/_ple_backup'\n"
+        "os.makedirs(dst, exist_ok=True)\n"
+        "copied = []\n"
+        "for i, p in enumerate(json.loads(sys.argv[1])):\n"
+        "    if os.path.isfile(p):\n"
+        "        meta_p = os.path.join(dst, f'{i}.path')\n"
+        "        data_p = os.path.join(dst, f'{i}.bin')\n"
+        "        shutil.copy2(p, data_p)\n"
+        "        with open(meta_p, 'w') as f: f.write(p)\n"
+        "        copied.append(p)\n"
+        "print(json.dumps(copied))\n"
+    )
+    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(valid))}"
+    res = await session.exec(cmd, timeout_sec=timeout_sec)
+    if not res.get("ok"):
+        return []
+    try:
+        return json.loads((res.get("stdout") or "[]").strip().splitlines()[-1])
+    except Exception:
+        return []
+
+
+async def restore_zero_byte_deliverables(session: taskbridge.Session, timeout_sec: int = 20) -> list[str]:
+    """Restore any deliverable left 0-byte or deleted if interrupted during a repair pass."""
+    script = (
+        "import json, os, shutil\n"
+        "dst = '/tmp/_ple_backup'\n"
+        "restored = []\n"
+        "if os.path.isdir(dst):\n"
+        "    for fn in sorted(os.listdir(dst)):\n"
+        "        if fn.endswith('.path'):\n"
+        "            idx = fn[:-5]\n"
+        "            orig = open(os.path.join(dst, fn)).read().strip()\n"
+        "            bak = os.path.join(dst, f'{idx}.bin')\n"
+        "            if os.path.isfile(bak) and (not os.path.isfile(orig) or os.path.getsize(orig) == 0):\n"
+        "                os.makedirs(os.path.dirname(orig) or '.', exist_ok=True)\n"
+        "                shutil.copy2(bak, orig)\n"
+        "                restored.append(orig)\n"
+        "print(json.dumps(restored))\n"
+    )
+    res = await session.exec(f"python3 -c {shlex.quote(script)}", timeout_sec=timeout_sec)
+    if not res.get("ok"):
+        return []
+    try:
+        return json.loads((res.get("stdout") or "[]").strip().splitlines()[-1])
+    except Exception:
+        return []
+
+
+async def run_layer1_audit(
+    session: taskbridge.Session,
+    baseline_snapshot: dict[str, dict[str, int]],
+    ledger: FactLedger | None,
+    timeout_sec: int = 30,
+) -> tuple[bool, list[str], list[str]]:
+    """Run deterministic L1 audit over newly created/modified files + unresolved hard constraints.
+
+    Returns: `(passed, issues, changed_paths)`.
+    """
+    current_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
+    changed = diff_snapshot(baseline_snapshot, current_snap)
+    issues: list[str] = []
+
+    if changed:
+        cmd = (
+            f"python3 - {shlex.quote(json.dumps(changed[:80]))} <<'__PLE_L1_EOF__'\n"
+            + _L1_CHECK_FILES_SCRIPT
+            + "\n__PLE_L1_EOF__\n"
+        )
+        res = await session.exec(cmd, timeout_sec=timeout_sec)
+        if res.get("ok") and res.get("exit_code", 1) == 0:
+            try:
+                parsed = json.loads((res.get("stdout") or "{}").strip().splitlines()[-1])
+                issues.extend(parsed.get("issues") or [])
+            except Exception as exc:
+                issues.append(f"L1 audit parse warning: {exc}")
+
+    if ledger is not None:
+        for fail_fact in ledger.unresolved_hard_constraints():
+            issues.append(
+                f"Unresolved hard_constraint FAIL [{fail_fact['id']}]: "
+                f"{fail_fact['parameter']}={fail_fact['value']} ({fail_fact.get('notes', '')})"
+            )
+
+    return (len(issues) == 0), issues, changed
