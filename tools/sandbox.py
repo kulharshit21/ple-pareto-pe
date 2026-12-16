@@ -357,6 +357,84 @@ def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
                 str(s.get("message") if isinstance(s, dict) else s).replace("\n", " ")[:220]
                 for s in stmts[:5]
             ]
+        # Extract unit scale, storey elevations, and placement/3D AABB overlap telemetry
+        try:
+            import ifcopenshell.util.unit as _iu  # type: ignore
+            import ifcopenshell.util.placement as _ip  # type: ignore
+            unit_m = float(_iu.calculate_unit_scale(model) or 1.0)
+            out["unit_scale_to_m"] = unit_m
+            out["storeys"] = [
+                {"name": getattr(s, "Name", None), "elevation_raw": float(getattr(s, "Elevation", 0.0) or 0.0)}
+                for s in model.by_type("IfcBuildingStorey")
+            ]
+            def _pts_bounds(types):
+                xs, ys, zs = [], [], []
+                for tp in types:
+                    for el in model.by_type(tp):
+                        plc = getattr(el, "ObjectPlacement", None)
+                        if plc is None:
+                            continue
+                        try:
+                            mat = _ip.get_local_placement(plc)
+                            xs.append(float(mat[0][3]) * unit_m)
+                            ys.append(float(mat[1][3]) * unit_m)
+                            zs.append(float(mat[2][3]) * unit_m)
+                        except Exception:
+                            pass
+                if not xs:
+                    return None
+                return [round(min(xs), 3), round(max(xs), 3), round(min(ys), 3), round(max(ys), 3), round(min(zs), 3), round(max(zs), 3)]
+            s_types = ("IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcFurniture", "IfcElectricDistributionBoard", "IfcUnitaryEquipment", "IfcFireSuppressionTerminal")
+            m_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment", "IfcFlowFitting")
+            out["structure_origin_bbox_m"] = _pts_bounds(s_types)
+            out["mep_origin_bbox_m"] = _pts_bounds(m_types)
+            try:
+                import time as _time
+                import ifcopenshell.geom as _ig  # type: ignore
+                g_set = _ig.settings()
+                try:
+                    g_set.set("use-world-coords", True)
+                except Exception:
+                    g_set.set(g_set.USE_WORLD_COORDS, True)
+                t_g = _time.monotonic()
+                def _aabbs(types):
+                    boxes = []
+                    for tp in types:
+                        for el in model.by_type(tp):
+                            if _time.monotonic() - t_g > 8.0 or len(boxes) >= 350:
+                                return boxes
+                            try:
+                                sh = _ig.create_shape(g_set, el)
+                                vs = sh.geometry.verts
+                                if not vs or len(vs) < 3:
+                                    continue
+                                vx, vy, vz = vs[0::3], vs[1::3], vs[2::3]
+                                boxes.append((getattr(el, "Name", None) or el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
+                            except Exception:
+                                pass
+                    return boxes
+                sb, mb = _aabbs(s_types), _aabbs(m_types)
+                tol = 0.005
+                clashes = []
+                for mn, (ax0, ax1, ay0, ay1, az0, az1) in mb:
+                    for sn, (bx0, bx1, by0, by1, bz0, bz1) in sb:
+                        if (ax0 + tol < bx1 and bx0 + tol < ax1 and ay0 + tol < by1 and by0 + tol < ay1 and az0 + tol < bz1 and bz0 + tol < az1):
+                            clashes.append(f"{mn} x {sn}")
+                            if len(clashes) >= 8:
+                                break
+                    if len(clashes) >= 8:
+                        break
+                if mb:
+                    out["mep_world_bbox_m"] = [
+                        round(min(b[1][0] for b in mb), 3), round(max(b[1][1] for b in mb), 3),
+                        round(min(b[1][2] for b in mb), 3), round(max(b[1][3] for b in mb), 3),
+                        round(min(b[1][4] for b in mb), 3), round(max(b[1][5] for b in mb), 3),
+                    ]
+                out["aabb_sample_clashes"] = clashes
+            except Exception:
+                pass
+        except Exception:
+            pass
     except ImportError:
         out["express_valid"] = None
     except Exception as exc:
@@ -413,7 +491,8 @@ SANDBOX_PROMPT_NOTE = (
     "  `python3 -c \"import sys; sys.path.insert(0, '/tmp/_ple_runtime'); import eng_helpers as eh; ...\"`\n"
     "- Available helpers: `eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
     "`eh.npv(rate, cfs)`, `eh.crf(rate, yrs)`, `eh.voltage_drop_pct(I, L_m, R_km, V, phase=3, X_km=..., pf=...)`, "
-    "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)`."
+    "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)` (for BIM/IFC4 tasks, "
+    "always call `audit_ifc_summary` to check EXPRESS rules, unit_scale_to_m, storey elevations, 3D XYZ bounds, and clashes)."
 )
 
 

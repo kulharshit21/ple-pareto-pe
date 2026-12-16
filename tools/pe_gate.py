@@ -192,6 +192,51 @@ def _check_one(p, label):
             if stmts:
                 first_msg = str(stmts[0].get("message") if isinstance(stmts[0], dict) else stmts[0]).replace("\n", " ")[:220]
                 issues.append(f"IFC EXPRESS schema validation failed ({len(stmts)} error(s)) in {label}; first: {first_msg}")
+            else:
+                try:
+                    import ifcopenshell.geom as _ig  # type: ignore
+                    import ifcopenshell.util.unit as _iu  # type: ignore
+                    unit_m = float(_iu.calculate_unit_scale(model) or 1.0)
+                    g_set = _ig.settings()
+                    try:
+                        g_set.set("use-world-coords", True)
+                    except Exception:
+                        g_set.set(g_set.USE_WORLD_COORDS, True)
+                    s_types = ("IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcFurniture", "IfcElectricDistributionBoard", "IfcUnitaryEquipment", "IfcFireSuppressionTerminal")
+                    m_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment", "IfcFlowFitting")
+                    def _geom_aabbs(types):
+                        boxes = []
+                        for tp in types:
+                            for el in model.by_type(tp):
+                                if time.monotonic() - t0 > 20.0 or len(boxes) >= 300:
+                                    return boxes
+                                try:
+                                    sh = _ig.create_shape(g_set, el)
+                                    vs = sh.geometry.verts
+                                    if vs and len(vs) >= 3:
+                                        vx, vy, vz = vs[0::3], vs[1::3], vs[2::3]
+                                        boxes.append((getattr(el, "Name", None) or el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
+                                except Exception:
+                                    pass
+                        return boxes
+                    sb, mb = _geom_aabbs(s_types), _geom_aabbs(m_types)
+                    if sb and mb:
+                        tol = 0.005
+                        clashes = []
+                        for mn, (ax0, ax1, ay0, ay1, az0, az1) in mb:
+                            for sn, (bx0, bx1, by0, by1, bz0, bz1) in sb:
+                                if (ax0 + tol < bx1 and bx0 + tol < ax1 and ay0 + tol < by1 and by0 + tol < ay1 and az0 + tol < bz1 and bz0 + tol < az1):
+                                    clashes.append(f"{mn} x {sn}")
+                                    break
+                        if len(clashes) > 5:
+                            s_z = (round(min(b[1][4] for b in sb), 2), round(max(b[1][5] for b in sb), 2))
+                            m_z = (round(min(b[1][4] for b in mb), 2), round(max(b[1][5] for b in mb), 2))
+                            issues.append(
+                                f"IFC 3D clash check failed in {label}: {len(clashes)} routed MEP element(s) intersect "
+                                f"structure/equipment/sprinklers (unit_m={unit_m}, struct_Z={s_z}m, mep_Z={m_z}m; sample: {clashes[:4]})"
+                            )
+                except Exception:
+                    pass
         except ImportError:
             with open(p, "rb") as f:
                 txt = f.read(2048).decode("utf-8", "ignore")

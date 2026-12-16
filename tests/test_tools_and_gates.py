@@ -257,6 +257,12 @@ class TestToolsAndGates(unittest.TestCase):
             good_wb.save(good_path)
             self.assertTrue(mod.audit_xlsx(str(good_path), recalc=False)["ok"])
 
+            ifc_path = Path(td) / "stub.ifc"
+            ifc_path.write_text("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
+            ifc_res = mod.audit_ifc_summary(str(ifc_path))
+            self.assertEqual(ifc_res["schema"], "IFC4")
+            self.assertIn("ok", ifc_res)
+
     def test_pe_gate_verdicts_readonly_and_mcp_budget(self) -> None:
         self.assertEqual(pe_gate.parse_pe_verdict("PASS\nEverything checks out."), (True, []))
         self.assertEqual(pe_gate.parse_pe_verdict("**PASS**\nVerified."), (True, []))
