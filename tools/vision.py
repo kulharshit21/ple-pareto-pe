@@ -91,7 +91,12 @@ class PendingImage:
 
 def is_vision_capable(model_name: str) -> bool:
     low = (model_name or "").lower()
-    return not any(h in low for h in NON_VISION_HINTS)
+    if any(h in low for h in NON_VISION_HINTS):
+        return False
+    # Text-only Qwen3/Qwen2.5 checkpoints reject image_url unless tagged with '-vl'/'vision'.
+    if ("qwen3" in low or "qwen2.5-" in low) and "vl" not in low and "vision" not in low:
+        return False
+    return True
 
 
 def validate_box(box: Any, default: list[float] | None = None) -> tuple[float, float, float, float] | None:

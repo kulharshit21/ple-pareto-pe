@@ -68,9 +68,12 @@ class TestLLMAndCompaction(unittest.TestCase):
         self.assertEqual(c_kw["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
         self.assertEqual(c_kw["messages"][1]["content"][0]["cache_control"], {"type": "ephemeral"})
 
-        # Cache disabled check
+        # Cache disabled check & vision capability gating
         nc_kw = harness.build_chat_kwargs("google-cloud/claude-opus-5-5", msgs, None, enable_cache=False)
         self.assertIsInstance(nc_kw["messages"][0]["content"], str)
+        self.assertFalse(harness.is_vision_capable("openai-compatible/qwen3-8b-awq"))
+        self.assertTrue(harness.is_vision_capable("openai-compatible/qwen/qwen3-vl-8b"))
+        self.assertTrue(harness.is_vision_capable("openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b"))
 
     def test_sse_delta_accumulator_thinking_and_gemini_extra(self) -> None:
         acc = harness._DeltaAccumulator()
