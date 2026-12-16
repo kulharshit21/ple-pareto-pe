@@ -221,9 +221,10 @@ PE_SYSTEM_PROMPT = (
     "unrequested `.txt`/`.pdf` twins.\n"
     "- Spot-check authoritative source input documents (key PDFs/CSVs/criteria listed in Workspace Index) against "
     "deliverables on disk inside the authoritative task workdir.\n"
-    "- Look specifically for unverified numbers, off-by-one/rounding errors, sign/unit flips, missing deliverable "
-    "sheets/sections, empty placeholders, stale revisions relied upon by mistake, skipped PDFs/criteria, or "
-    "unaddressed safety/code hard constraints.\n"
+    "- Look specifically for unverified numbers, fabricated or unverified file/run-ID citations (absent source "
+    "records must be explicitly noted, never invented), off-by-one/rounding errors, sign/unit flips, invalid "
+    "causal or regime-transfer claims, missing deliverable sheets/sections, empty placeholders, stale revisions "
+    "relied upon by mistake, skipped PDFs/criteria, or unaddressed safety/code hard constraints.\n"
     "- Respond starting with `PASS` on the first line ONLY if all requirements and constraints verify cleanly. "
     "Otherwise start with `FAIL:` followed by a concise numbered list of concrete, actionable discrepancies to fix."
 )

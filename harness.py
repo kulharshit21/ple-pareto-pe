@@ -115,8 +115,9 @@ SYSTEM_PROMPT = (
     "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
     "are mapped (within your first ~50–60 turns on long tasks), audit generated spreadsheets (`.xlsx`/`.xlsm`), "
     "documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
-    "5. Do not leave detached `env -i` background processes running. Only report verified files, numbers, "
-    "and observed command results in your final response."
+    "5. Only cite verified files, identifiers, and numbers observed on disk; explicitly state when an expected "
+    "record, log, or run ID is absent rather than inventing one, and trace shared vs local causal mechanisms and "
+    "sign/direction effects across dependent load regimes. Do not leave detached `env -i` background processes running."
 )
 
 SUMMARY_PROMPT = (
@@ -1341,6 +1342,26 @@ class EngineeringAgent:
             return json.dumps({"ok": False, "error": (exec_output(res) or f"ls failed: {path}")[:300]})
         return clip(exec_output(res).strip(), self.cfg.tool_result_chars)
 
+    def _append_images_hysteresis(self, target_msgs: list[dict[str, Any]], pending_imgs: list[PendingImage]) -> None:
+        """Append attached images and batch-prune with 3x hysteresis to preserve server KV prefix caching."""
+        content_arr: list[dict[str, Any]] = []
+        for im in pending_imgs:
+            content_arr.append({"type": "text", "text": im.label})
+            content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
+        target_msgs.append({"role": "user", "content": content_arr})
+        if self.cfg.max_images > 0:
+            live_imgs = sum(
+                1
+                for m in target_msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            if live_imgs > max(9, self.cfg.max_images * 3):
+                prune_old_images(target_msgs, max_images=self.cfg.max_images)
+        else:
+            prune_old_images(target_msgs, max_images=0)
+
     async def _run_layer2_pe_review(
         self,
         task_instruction: str,
@@ -1393,12 +1414,7 @@ class EngineeringAgent:
                 if img is not None:
                     pending_imgs.append(img)
             if pending_imgs:
-                content_arr: list[dict[str, Any]] = []
-                for im in pending_imgs:
-                    content_arr.append({"type": "text", "text": im.label})
-                    content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
-                pe_msgs.append({"role": "user", "content": content_arr})
-                prune_old_images(pe_msgs, max_images=self.cfg.max_images)
+                self._append_images_hysteresis(pe_msgs, pending_imgs)
 
         # Force an explicit text-only verdict if tool budget exhausted mid-tool-loop.
         usable = self.usable_time_left()
@@ -1600,25 +1616,7 @@ class EngineeringAgent:
                         if img is not None:
                             pending_imgs.append(img)
                     if pending_imgs:
-                        content_arr: list[dict[str, Any]] = []
-                        for im in pending_imgs:
-                            content_arr.append({"type": "text", "text": im.label})
-                            content_arr.append({"type": "image_url", "image_url": {"url": f"data:{im.mime};base64,{im.b64}", "detail": "high"}})
-                        messages.append({"role": "user", "content": content_arr})
-                        # Hysteresis batch pruning: allow up to 3x max_images before batch-evicting down
-                        # to max_images, avoiding per-turn KV prefix invalidation on consecutive views.
-                        if self.cfg.max_images > 0:
-                            live_imgs = sum(
-                                1
-                                for m in messages
-                                if isinstance(m.get("content"), list)
-                                for p in m["content"]
-                                if isinstance(p, dict) and p.get("type") == "image_url"
-                            )
-                            if live_imgs > max(9, self.cfg.max_images * 3):
-                                prune_old_images(messages, max_images=self.cfg.max_images)
-                        else:
-                            prune_old_images(messages, max_images=0)
+                        self._append_images_hysteresis(messages, pending_imgs)
                     continue
 
                 # Model ended turn without tool calls. First catch length cutoff / empty reply.
