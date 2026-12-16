@@ -1349,7 +1349,13 @@ class EngineeringAgent:
             return json.dumps({"ok": False, "error": (exec_output(res) or f"ls failed: {path}")[:300]})
         return clip(exec_output(res).strip(), self.cfg.tool_result_chars)
 
-    def _append_images_hysteresis(self, target_msgs: list[dict[str, Any]], pending_imgs: list[PendingImage]) -> None:
+    def _append_images_hysteresis(
+        self,
+        target_msgs: list[dict[str, Any]],
+        pending_imgs: list[PendingImage],
+        *,
+        hysteresis_cap: int | None = None,
+    ) -> None:
         """Append attached images and batch-prune with 3x hysteresis to preserve server KV prefix caching."""
         content_arr: list[dict[str, Any]] = []
         for im in pending_imgs:
@@ -1364,7 +1370,8 @@ class EngineeringAgent:
                 for p in m["content"]
                 if isinstance(p, dict) and p.get("type") == "image_url"
             )
-            if live_imgs > max(9, self.cfg.max_images * 3):
+            limit = hysteresis_cap if hysteresis_cap is not None else max(9, self.cfg.max_images * 3)
+            if live_imgs > limit:
                 prune_old_images(target_msgs, max_images=self.cfg.max_images)
         else:
             prune_old_images(target_msgs, max_images=0)
@@ -1421,7 +1428,11 @@ class EngineeringAgent:
                 if img is not None:
                     pending_imgs.append(img)
             if pending_imgs:
-                self._append_images_hysteresis(pe_msgs, pending_imgs)
+                self._append_images_hysteresis(
+                    pe_msgs,
+                    pending_imgs,
+                    hysteresis_cap=max(14, self.cfg.max_images * 4),
+                )
 
         # Force an explicit text-only verdict if tool budget exhausted mid-tool-loop.
         usable = self.usable_time_left()
@@ -1661,6 +1672,7 @@ class EngineeringAgent:
                 )
                 await emit_telem(self.session, "gate_l1", **{"pass": l1_ok, "issues": len(l1_issues)})
                 if not l1_ok:
+                    await self.session.log("[gate_l1] " + " | ".join(str(x)[:160] for x in l1_issues[:8]))
                     if l1_retries < self.cfg.max_l1_retries:
                         l1_retries += 1
                         messages.append({
@@ -1668,7 +1680,8 @@ class EngineeringAgent:
                             "content": (
                                 "Layer 1 verification detected issues in your deliverables/constraints:\n"
                                 + "\n".join(f"- {it}" for it in l1_issues)
-                                + "\nFix each issue cleanly and re-verify before finishing."
+                                + "\nExecute real bash/write_file/edit_file tool calls now to fix every issue and "
+                                "finalize deliverables—do not stop with prose describing planned commands."
                             ),
                         })
                         continue
@@ -1690,6 +1703,7 @@ class EngineeringAgent:
                         )
                         await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=("PASS" if pe_ok else "FAIL"))
                         if not pe_ok:
+                            await self.session.log("[gate_l2] " + " | ".join(str(x)[:160] for x in pe_issues[:6]))
                             messages.append({
                                 "role": "user",
                                 "content": (

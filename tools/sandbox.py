@@ -103,7 +103,38 @@ _UNIT_SCALE_SI = {
     "h": ("time", 3600.0),
 }
 
-_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
+_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
+
+_TEMP_ALIASES = {
+    "c": "c", "degc": "c", "°c": "c", "celsius": "c",
+    "f": "f", "degf": "f", "°f": "f", "fahrenheit": "f",
+    "k": "k", "kelvin": "k",
+    "r": "r", "degr": "r", "rankine": "r",
+}
+
+
+def _to_kelvin(val: float, tkey: str) -> float:
+    if tkey == "k":
+        return float(val)
+    if tkey == "c":
+        return float(val) + 273.15
+    if tkey == "f":
+        return (float(val) - 32.0) * (5.0 / 9.0) + 273.15
+    if tkey == "r":
+        return float(val) * (5.0 / 9.0)
+    raise ValueError(f"Unknown temperature unit: {tkey}")
+
+
+def _from_kelvin(kval: float, tkey: str) -> float:
+    if tkey == "k":
+        return float(kval)
+    if tkey == "c":
+        return float(kval) - 273.15
+    if tkey == "f":
+        return (float(kval) - 273.15) * (9.0 / 5.0) + 32.0
+    if tkey == "r":
+        return float(kval) * (9.0 / 5.0)
+    raise ValueError(f"Unknown temperature unit: {tkey}")
 
 
 def ureg():
@@ -117,12 +148,14 @@ def ureg():
 
 
 def convert(value: float, src_unit: str, dst_unit: str) -> float:
-    """Convert value between units using pint when available, else built-in factors."""
+    """Convert value between units using pint when available, else built-in factors & temperatures."""
+    s_key = src_unit.strip().lower().replace(" ", "")
+    d_key = dst_unit.strip().lower().replace(" ", "")
+    if s_key in _TEMP_ALIASES and d_key in _TEMP_ALIASES:
+        return _from_kelvin(_to_kelvin(value, _TEMP_ALIASES[s_key]), _TEMP_ALIASES[d_key])
     reg = ureg()
     if reg is not None:
         return float(reg.Quantity(value, src_unit).to(dst_unit).magnitude)
-    s_key = src_unit.strip().lower().replace(" ", "")
-    d_key = dst_unit.strip().lower().replace(" ", "")
     if s_key in _UNIT_SCALE_SI and d_key in _UNIT_SCALE_SI:
         s_dim, s_mul = _UNIT_SCALE_SI[s_key]
         d_dim, d_mul = _UNIT_SCALE_SI[d_key]
@@ -134,11 +167,13 @@ def convert(value: float, src_unit: str, dst_unit: str) -> float:
 
 def to_si(value: float, unit: str) -> tuple[float, str]:
     """Convert value to coherent base SI unit using pint when available, else built-in factors."""
+    key = unit.strip().lower().replace(" ", "")
+    if key in _TEMP_ALIASES:
+        return _to_kelvin(value, _TEMP_ALIASES[key]), "K"
     reg = ureg()
     if reg is not None:
         q = reg.Quantity(value, unit).to_base_units()
         return float(q.magnitude), str(q.units)
-    key = unit.strip().lower().replace(" ", "")
     si_names = {
         "len": "m",
         "area": "m^2",
@@ -329,6 +364,47 @@ def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
         out["express_valid"] = False
         out["express_error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+def npv(rate: float, cashflows: list[float], t0_included: bool = True) -> float:
+    """Compute Net Present Value for periodic cashflows (t=0,1,... if t0_included else t=1,2,...)."""
+    start = 0 if t0_included else 1
+    return float(sum(float(cf) / ((1.0 + float(rate)) ** (start + i)) for i, cf in enumerate(cashflows)))
+
+
+def crf(rate: float, years: int) -> float:
+    """Compute Capital Recovery Factor A/P = r(1+r)^n / ((1+r)^n - 1)."""
+    if years <= 0:
+        raise ValueError("years must be > 0")
+    r = float(rate)
+    if abs(r) < 1e-12:
+        return 1.0 / years
+    f = (1.0 + r) ** years
+    return float((r * f) / (f - 1.0))
+
+
+def voltage_drop_pct(
+    current_a: float,
+    one_way_m: float,
+    r_ohm_per_km: float,
+    voltage_v: float,
+    *,
+    phase: int = 3,
+    x_ohm_per_km: float = 0.0,
+    pf: float = 0.85,
+    parallel_sets: int = 1,
+) -> float:
+    """Standard IEC/NEC radial percent voltage drop: 100 * K * I * (L_km/sets) * (R*cos + X*sin) / V."""
+    import math
+
+    if voltage_v <= 0 or parallel_sets < 1 or phase not in (1, 3):
+        raise ValueError("voltage_v>0, parallel_sets>=1, and phase in {1,3} required")
+    cos_t = max(-1.0, min(1.0, float(pf)))
+    sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+    k = math.sqrt(3.0) if phase == 3 else 2.0
+    z_eff = float(r_ohm_per_km) * cos_t + float(x_ohm_per_km) * sin_t
+    dv = k * float(current_a) * (float(one_way_m) / 1000.0 / parallel_sets) * z_eff
+    return float(100.0 * dv / float(voltage_v))
 '''
 
 SANDBOX_PROMPT_NOTE = (
@@ -336,6 +412,7 @@ SANDBOX_PROMPT_NOTE = (
     "- Never do mental unit conversions or skip workbook validation. Inside `bash`, run:\n"
     "  `python3 -c \"import sys; sys.path.insert(0, '/tmp/_ple_runtime'); import eng_helpers as eh; ...\"`\n"
     "- Available helpers: `eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
+    "`eh.npv(rate, cfs)`, `eh.crf(rate, yrs)`, `eh.voltage_drop_pct(I, L_m, R_km, V, phase=3, X_km=..., pf=...)`, "
     "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)`."
 )
 

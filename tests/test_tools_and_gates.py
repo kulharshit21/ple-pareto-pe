@@ -228,6 +228,13 @@ class TestToolsAndGates(unittest.TestCase):
             self.assertEqual(si_unit, "W")
             self.assertEqual(mod.to_si(250.0, "kVA"), (250000.0, "VA"))
             self.assertAlmostEqual(mod.convert(100.0, "kWh", "btu"), 341214.16, delta=5.0)
+            self.assertAlmostEqual(mod.convert(212.0, "degF", "degC"), 100.0, places=4)
+            self.assertEqual(mod.to_si(25.0, "degC"), (298.15, "K"))
+            self.assertAlmostEqual(mod.npv(0.10, [-100.0, 55.0, 60.5]), 0.0, places=6)
+            self.assertAlmostEqual(mod.crf(0.05, 25), 0.070952, places=5)
+            vd = mod.voltage_drop_pct(100.0, 50.0, 0.387, 480.0, phase=3, x_ohm_per_km=0.148, pf=0.85)
+            self.assertGreater(vd, 0.5)
+            self.assertLess(vd, 1.5)
             with self.assertRaises(ValueError):
                 mod.convert(5.0, "m", "psi")
 
