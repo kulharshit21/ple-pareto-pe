@@ -336,6 +336,42 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(res_batch["masked"], 2)
             self.assertGreaterEqual(res_batch["freed_chars"], 8000)
 
+            # 4) RateLimit 429 transient backoff is independent of remedy() retries and spans full RETRY_WAITS
+            sleeps: list[float] = []
+            orig_sleep = asyncio.sleep
+
+            async def _fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+
+            class _RateErr(Exception):
+                def __init__(self, ra: str) -> None:
+                    self.status_code = 429
+                    self.response = types.SimpleNamespace(headers={"Retry-After": ra})
+                    super().__init__("429 rate limited")
+
+            rl_calls = {"n": 0}
+
+            async def _rl_stream():
+                yield types.SimpleNamespace(type="response.output_text.delta", delta="Recovered OK")
+                yield types.SimpleNamespace(type="response.completed", response=types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=10, output_tokens=3)))
+
+            async def _rl_create(**kwargs):
+                rl_calls["n"] += 1
+                if rl_calls["n"] <= 6:
+                    raise _RateErr("7")
+                return _rl_stream()
+
+            agent.client = types.SimpleNamespace(responses=types.SimpleNamespace(create=_rl_create), close=lambda: orig_sleep(0))
+            agent.use_responses_api = True
+            asyncio.sleep = _fake_sleep  # type: ignore[assignment]
+            try:
+                rep_rl = await agent.complete([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], tools=None)
+            finally:
+                asyncio.sleep = orig_sleep
+            self.assertEqual(rep_rl.content, "Recovered OK")
+            self.assertEqual(len(sleeps), 6)
+            self.assertGreaterEqual(sleeps[0], 8.0)
+
         asyncio.run(_run())
 
 

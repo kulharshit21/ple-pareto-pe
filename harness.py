@@ -62,7 +62,7 @@ from tools.vision import (
     strip_all_images,
 )
 
-RETRY_WAITS = (2, 5, 12, 25, 45)
+RETRY_WAITS = (2, 5, 12, 25, 45, 65)
 DEFAULT_TOOL_RESULT_CHARS = 30_000
 DEFAULT_KEEP_RECENT_RESULTS = 12
 DEFAULT_MAX_IMAGES = 3
@@ -1040,7 +1040,8 @@ class EngineeringAgent:
     ) -> LLMReply:
         """Execute LLM request with retry waits, 400 `remedy()`, and Responses fallback."""
         last_exc: Exception | None = None
-        for attempt in range(len(RETRY_WAITS) + 2):
+        transient_retries = 0
+        for _ in range(len(RETRY_WAITS) + 6):
             usable = self.usable_time_left()
             if usable is not None and usable <= 1.0 and role_label != "wrapup":
                 raise TimeoutError("Deadline margin reached before LLM call")
@@ -1093,8 +1094,17 @@ class EngineeringAgent:
                     raise
 
                 # Transient retry (408, 409, 429, 5xx, network/stream drops)
-                if _is_retryable_llm_error(exc, status) and attempt < len(RETRY_WAITS):
-                    wait = RETRY_WAITS[attempt]
+                if _is_retryable_llm_error(exc, status) and transient_retries < len(RETRY_WAITS):
+                    wait = float(RETRY_WAITS[transient_retries])
+                    transient_retries += 1
+                    resp = getattr(exc, "response", None)
+                    hdrs = getattr(resp, "headers", None) or {}
+                    ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
+                    if status == 429 and ra is not None:
+                        try:
+                            wait = max(wait, min(90.0, float(ra) + 1.0))
+                        except Exception:
+                            pass
                     rem = self.usable_time_left()
                     if rem is not None:
                         if rem <= 2.0:
