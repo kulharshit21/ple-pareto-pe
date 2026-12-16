@@ -881,7 +881,7 @@ class EngineeringAgent:
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
-        self.milestone_nudged = False
+        self.milestone_stage = 0
         self.vision_calls_by_path: dict[str, int] = {}
 
     async def close(self) -> None:
@@ -1141,9 +1141,11 @@ class EngineeringAgent:
         parts = ["<compacted_context>", summary_text or "[Prior turns compacted]"]
         if ledger_block:
             parts.append(ledger_block)
+        rem_s = self.usable_time_left()
+        rem_note = f", ~{int(rem_s // 60)}m left" if rem_s is not None else ""
         parts.append(
-            "[Post-Compaction Grounding Check] Re-verify critical paths, deliverables, and "
-            "constraints on disk against the prompt before relying on summarized claims."
+            f"[Active State: Turn {self.turns}{rem_note}] Re-verify actual files in `workdir` (`output/`) "
+            "and governing constraints on disk before relying on summarized claims."
         )
         parts.append("</compacted_context>")
         bridge_msg = {"role": "user", "content": "\n\n".join(parts)}
@@ -1514,21 +1516,24 @@ class EngineeringAgent:
                         ),
                     })
 
-                if not self.milestone_nudged and self.turns >= 100 and self.cfg.enable_pe_mode != "0":
-                    self.milestone_nudged = True
+                next_milestone = 100 if self.milestone_stage == 0 else (180 if self.milestone_stage == 1 else 10**9)
+                if self.turns >= next_milestone and self.cfg.enable_pe_mode != "0":
+                    self.milestone_stage += 1
                     try:
                         snap_now = await collect_snapshot(self.session, timeout_sec=min(12, self.exec_timeout(12)))
                         changed_now = list(snap_now.get("changed") or []) if isinstance(snap_now, dict) and snap_now.get("diff_mode") else []
                         has_out = any(
-                            ("/output" in p or p.endswith((".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".py")))
+                            ("/output/" in p.replace("\\", "/") or p.endswith((".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".ifc", ".dxf", ".pptx")))
                             for p in changed_now
                         )
                         if snap_now.get("diff_mode") and not has_out:
+                            urgency = "URGENT " if self.milestone_stage >= 2 else ""
                             messages.append({
                                 "role": "user",
                                 "content": (
-                                    "[MILESTONE CHECK] ~100 turns elapsed without deliverable files created in `workdir`. "
-                                    "Write/package an initial complete deliverable on disk now and verify it iteratively."
+                                    f"[{urgency}MILESTONE CHECK - Turn {self.turns}] No final deliverables found yet in "
+                                    "`output/` (`.zip`/`.xlsx`/`.docx`/`.pdf`/`.ifc`/`.dxf`). Write/package an initial "
+                                    "complete deliverable on disk now and verify it iteratively before exhausting budget."
                                 ),
                             })
                     except Exception:
