@@ -1210,7 +1210,8 @@ class EngineeringAgent:
                     return formatted, None
                 return clip(formatted, self.cfg.tool_result_chars), None
             except Exception as exc:
-                if isinstance(exc, IsADirectoryError) or "directory" in str(exc).lower():
+                msg_low = str(exc).lower()
+                if isinstance(exc, IsADirectoryError) or ("is a directory" in msg_low and not isinstance(exc, FileNotFoundError)):
                     return await self._list_dir_readonly(path), None
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
 

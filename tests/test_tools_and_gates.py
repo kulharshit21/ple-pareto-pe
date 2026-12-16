@@ -38,10 +38,12 @@ class _MockSession:
         return self._rem
 
     def _resolve(self, p: str) -> Path:
+        pp = Path(p)
+        if pp.is_absolute() and pp.exists():
+            return pp
         if p.startswith("/tmp/"):
             return self.tmp_dir / ("_tmp_" + Path(p).name)
-        pp = Path(p)
-        return pp if pp.is_absolute() and pp.exists() else (self.tmp_dir / p)
+        return self.tmp_dir / p
 
     async def exec(self, command: str, timeout_sec: int = 120) -> dict:
         import shlex
