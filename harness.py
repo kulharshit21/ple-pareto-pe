@@ -197,6 +197,29 @@ BASE_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+
+def _instruction_expects_files(instruction: str) -> bool:
+    """Return True if task instruction requests file creation or output artifacts."""
+    import re
+
+    low = (instruction or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "output/", "/output", "submission/", "/submission",
+            ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".ifc", ".dxf",
+            ".zip", ".json", ".md", ".csv", ".txt", ".png", ".py",
+        )
+    ):
+        return True
+    return bool(re.search(
+        r"\b(write|create|generate|produce|prepare|draft|save|deliver|deliverable|export|"
+        r"revise|revision|memorandum|memo|report|package|workbook|spreadsheet|schedule|"
+        r"drawing|sheet|table|plan|model|calculations)\b",
+        low,
+    ))
+
+
 MCP_FIND_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -1453,6 +1476,7 @@ class EngineeringAgent:
             {"role": "user", "content": brief},
         ]
         pe_tool_schemas = self.pe_tools()
+        pe_read_calls = 0
 
         for pe_turn in range(turn_cap):
             usable = self.usable_time_left()
@@ -1472,12 +1496,34 @@ class EngineeringAgent:
             )
             pe_msgs.append(reply.to_assistant_message())
             if not reply.tool_calls:
-                return parse_pe_verdict(reply.content)
+                verdict_pass, verdict_issues = parse_pe_verdict(reply.content)
+                usable_now = self.usable_time_left()
+                if (
+                    verdict_pass
+                    and pe_read_calls == 0
+                    and pe_turn < turn_cap - 1
+                    and turn_cap >= 3
+                    and (usable_now is None or usable_now > 45.0)
+                ):
+                    pe_msgs.append({
+                        "role": "user",
+                        "content": (
+                            "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
+                            "calling any inspection tool (`read_file`, `view_pdf`, `bash`, or `manage_facts`). "
+                            "You MUST read at least one deliverable/source file on disk to verify values "
+                            "and formatting before issuing a PASS verdict."
+                        ),
+                    })
+                    continue
+                return verdict_pass, verdict_issues
 
             pending_imgs: list[PendingImage] = []
             for tc in reply.tool_calls:
                 fn = tc.get("function") or {}
-                out_txt, img = await self.run_tool(fn.get("name", ""), fn.get("arguments", ""), readonly_mode=True)
+                fn_name = str(fn.get("name", ""))
+                if fn_name in ("read_file", "view_pdf", "view_image", "bash", "manage_facts"):
+                    pe_read_calls += 1
+                out_txt, img = await self.run_tool(fn_name, fn.get("arguments", ""), readonly_mode=True)
                 pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
                 if img is not None:
                     pending_imgs.append(img)
@@ -1729,6 +1775,7 @@ class EngineeringAgent:
                     self.baseline_snapshot,
                     self.ledger,
                     timeout_sec=l1_tmo,
+                    require_deliverables=_instruction_expects_files(instruction),
                 )
                 out_scripts = [
                     p for p in changed_paths

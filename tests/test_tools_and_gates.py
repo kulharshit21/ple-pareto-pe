@@ -544,6 +544,62 @@ class TestToolsAndGates(unittest.TestCase):
                 self.assertIn("IFC", joined)
                 self.assertIn("PDF", joined)
 
+                # Test L1 rejecting empty workspace, script-only changes, and crashing output/solution.py
+                with tempfile.TemporaryDirectory() as td_empty:
+                    sess_empty = _MockSession(Path(td_empty))
+                    ok_empty, issues_empty, ch_empty = await pe_gate.run_layer1_audit(sess_empty, {}, agent2.ledger)
+                    self.assertFalse(ok_empty)
+                    self.assertEqual(ch_empty, [])
+                    self.assertIn("No modified or newly created deliverable", "\n".join(issues_empty))
+
+                    scratch_py = Path(td_empty) / "scratch.py"
+                    scratch_py.write_text("x = 1\n", encoding="utf-8")
+                    ok_py, issues_py, _ = await pe_gate.run_layer1_audit(sess_empty, {}, agent2.ledger)
+                    self.assertFalse(ok_py)
+                    self.assertIn("no deliverable outputs", "\n".join(issues_py))
+
+                    out_dir = Path(td_empty) / "output"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    bad_sol = out_dir / "solution.py"
+                    bad_sol.write_text("raise ZeroDivisionError('boom')\n", encoding="utf-8")
+                    ok_sol, issues_sol, _ = await pe_gate.run_layer1_audit(sess_empty, {}, agent2.ledger)
+                    self.assertFalse(ok_sol)
+                    self.assertIn("ZeroDivisionError", "\n".join(issues_sol))
+                self.assertFalse(harness._instruction_expects_files("Verify output OK."))
+                self.assertTrue(harness._instruction_expects_files("Generate /app/output/memo.docx"))
+                self.assertTrue(harness._instruction_expects_files("Please write hello.txt"))
+
+                # Test PE layer rejecting blind PASS emitted with 0 read/inspection tool calls
+                class _BlindThenInspectPE(harness.EngineeringAgent):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        self.call_idx = 0
+                        self.saw_rejection = False
+
+                    async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
+                        self.call_idx += 1
+                        if self.call_idx == 1:
+                            return harness.LLMReply(content="PASS\nLooks fine without reading.")
+                        if self.call_idx == 2:
+                            self.saw_rejection = "VERDICT REJECTED" in str(messages[-1]["content"])
+                            return harness.LLMReply(
+                                content="Inspecting deliverable",
+                                tool_calls=[{
+                                    "id": "pe_read_1",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": json.dumps({"path": str(docx_p)})},
+                                }],
+                            )
+                        return harness.LLMReply(content="FAIL:\n1. Verified calculation defect after inspection")
+
+                blind_cfg = harness.HarnessConfig(**{**pe_cfg.__dict__, "pe_max_turns": 4})
+                blind_agent = _BlindThenInspectPE(sess, blind_cfg, client=object())  # type: ignore[arg-type]
+                blind_ok, blind_issues = await blind_agent._run_layer2_pe_review("Check spec", [str(docx_p)], "Done.")
+                self.assertTrue(blind_agent.saw_rejection)
+                self.assertFalse(blind_ok)
+                self.assertEqual(len(blind_issues), 1)
+                self.assertIn("Verified calculation defect", blind_issues[0])
+
         asyncio.run(_run())
 
 

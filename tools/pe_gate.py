@@ -171,11 +171,46 @@ def _check_one(p, label):
         except Exception as exc:
             issues.append(f"Corrupted DOCX {label} (plain text was written instead of OpenXML ZIP — delete and regenerate via bash + python-docx, never write_file): {type(exc).__name__}: {exc}")
     elif ext == ".py":
+        py_ok = True
+        src_bytes = b""
         try:
             with open(p, "rb") as f:
-                compile(f.read(), p, "exec")
+                src_bytes = f.read()
+                compile(src_bytes, p, "exec")
         except SyntaxError as exc:
+            py_ok = False
             issues.append(f"Python SyntaxError in deliverable script {label} line {exc.lineno}: {exc.msg}")
+        p_norm = p.replace("\\", "/")
+        base_py = os.path.basename(p).lower()
+        is_entry = base_py in ("solution.py", "solve.py", "run.py", "main.py") or (
+            b"__main__" in src_bytes and not base_py.startswith("test_")
+        )
+        if (
+            py_ok
+            and "!" not in label
+            and is_entry
+            and ("/output/" in p_norm or "/submission/" in p_norm)
+        ):
+            import subprocess
+            try:
+                proc = subprocess.run(
+                    [sys.executable, p],
+                    cwd=os.path.dirname(p) or "/app",
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                    err_low = err_tail.lower()
+                    if not ("usage:" in err_low or ("sys.argv[" in err_low and "indexerror" in err_low)):
+                        issues.append(
+                            f"Deliverable script {label} failed on execution (exit {proc.returncode}): {err_tail}"
+                        )
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception as exc:
+                issues.append(f"Deliverable script {label} execution check error: {exc}")
     elif ext == ".json":
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -425,6 +460,7 @@ async def run_layer1_audit(
     baseline_snapshot: dict[str, dict[str, int]],
     ledger: FactLedger | None,
     timeout_sec: int = 30,
+    require_deliverables: bool = True,
 ) -> tuple[bool, list[str], list[str]]:
     """Run deterministic L1 audit over newly created/modified files + unresolved hard constraints.
 
@@ -437,6 +473,32 @@ async def run_layer1_audit(
         snap_map = raw_snap.get("snap", raw_snap) if isinstance(raw_snap, dict) else {}
         changed = diff_snapshot(baseline_snapshot, snap_map)
     issues: list[str] = []
+
+    deliverable_exts = (
+        ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".ifc", ".dxf", ".zip", ".json", ".md", ".csv", ".txt"
+    )
+    if require_deliverables:
+        if not changed:
+            issues.append(
+                "No modified or newly created deliverable files were detected. "
+                "Create all required output files under /app/output/ (or the exact target path in the prompt) before finishing."
+            )
+        else:
+            has_deliverable = any(
+                not str(p).startswith("!")
+                and (
+                    "/output/" in str(p).replace("\\", "/")
+                    or "/submission/" in str(p).replace("\\", "/")
+                    or str(p).lower().endswith(deliverable_exts)
+                )
+                for p in changed
+            )
+            if not has_deliverable:
+                issues.append(
+                    f"Modified files ({len(changed)}) contain no deliverable outputs under /output/, /submission/, "
+                    "or standard output formats (.pdf/.docx/.xlsx/.ifc/.json/.md/.csv). "
+                    "Execute your generator script and verify final deliverable files exist on disk."
+                )
 
     if changed:
         cmd = (
