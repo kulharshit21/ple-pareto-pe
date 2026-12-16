@@ -250,6 +250,8 @@ class TestToolsAndGates(unittest.TestCase):
 
     def test_pe_gate_verdicts_readonly_and_mcp_budget(self) -> None:
         self.assertEqual(pe_gate.parse_pe_verdict("PASS\nEverything checks out."), (True, []))
+        self.assertEqual(pe_gate.parse_pe_verdict("**PASS**\nVerified."), (True, []))
+        self.assertEqual(pe_gate.parse_pe_verdict("### Verdict: PASS — clean"), (True, []))
         ok, issues = pe_gate.parse_pe_verdict("FAIL:\n1. Wrong voltage drop\n2. Missing cover sheet")
         self.assertFalse(ok)
         self.assertEqual(len(issues), 2)

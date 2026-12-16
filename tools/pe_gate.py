@@ -230,15 +230,18 @@ PE_SYSTEM_PROMPT = (
 
 
 def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
-    """Parse PE review response into `(passed, issue_lines)`."""
+    """Parse PE review response into `(passed, issue_lines)` handling Markdown prefixes cleanly."""
     clean = (text or "").strip()
     if not clean:
         return True, []
     first_line = clean.splitlines()[0].strip()
-    if re.match(r"^PASS\b", first_line, flags=re.IGNORECASE):
+    if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?PASS\b", first_line, flags=re.IGNORECASE):
         return True, []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
-    issues = [ln for ln in lines if not re.match(r"^FAIL\s*:?$", ln, flags=re.IGNORECASE)]
+    issues = [
+        ln for ln in lines
+        if not re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?FAIL\s*:?[*_`]*$", ln, flags=re.IGNORECASE)
+    ]
     return False, (issues[:15] if issues else [clean[:600]])
 
 
