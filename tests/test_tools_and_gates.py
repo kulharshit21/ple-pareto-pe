@@ -628,11 +628,48 @@ class TestToolsAndGates(unittest.TestCase):
 
                 with tempfile.TemporaryDirectory() as td_loop:
                     sess_loop = _MockSession(Path(td_loop))
-                    loop_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 3})
+                    loop_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 10})
                     loop_agent = _InfiniteBashAgent(sess_loop, loop_cfg, client=object())  # type: ignore[arg-type]
                     await loop_agent.solve()
-                    self.assertEqual(loop_agent.turns, 3)
-                    self.assertTrue(loop_agent.turn_wrapup_warned)
+                    self.assertEqual(loop_agent.turns, 6)
+
+                class _TwoTurnCapAgent(harness.EngineeringAgent):
+                    async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
+                        return harness.LLMReply(
+                            content="",
+                            tool_calls=[{
+                                "id": f"c_{self.turns}",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": json.dumps({"command": f"echo step_{self.turns}"})},
+                            }],
+                        )
+
+                with tempfile.TemporaryDirectory() as td_cap:
+                    sess_cap = _MockSession(Path(td_cap))
+                    cap_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 3})
+                    cap_agent = _TwoTurnCapAgent(sess_cap, cap_cfg, client=object())  # type: ignore[arg-type]
+                    await cap_agent.solve()
+                    self.assertEqual(cap_agent.turns, 3)
+                    self.assertTrue(cap_agent.turn_wrapup_warned)
+
+                # Test qwen3-8b context budget + force=True emergency compaction below keep_recent=12
+                self.assertEqual(dict(harness.CONTEXT_LIMITS)["qwen3-8b"], 40_960)
+                self.assertEqual(harness.default_compact_at("qwen3-8b-awq"), 28_000)
+                msgs_short = [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "task"},
+                ]
+                for idx in range(5):
+                    tc_id = f"tc_{idx}"
+                    msgs_short.append({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{"id": tc_id, "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+                    })
+                    msgs_short.append({"role": "tool", "tool_call_id": tc_id, "content": f"out_{idx} " + ("x" * 200)})
+                compacted = await agent2.compact(msgs_short, force=True)
+                self.assertTrue(compacted)
+                self.assertLess(len(msgs_short), 12)
 
         asyncio.run(_run())
 

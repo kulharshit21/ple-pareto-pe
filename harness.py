@@ -82,6 +82,7 @@ CONTEXT_LIMITS = (
     ("glm-5", 200_000),
     ("gemma-4", 128_000),
     ("llama-4", 200_000),
+    ("qwen3-8b", 40_960),
 )
 
 COMPACT_AT_DEFAULTS = (
@@ -89,6 +90,7 @@ COMPACT_AT_DEFAULTS = (
     ("claude-opus-5-5", 120_000),
     ("claude-", 120_000),
     ("deepseek", 90_000),
+    ("qwen3-8b", 28_000),
     ("qwen", 85_000),
     ("nemotron", 95_000),
     ("kimi", 110_000),
@@ -1113,9 +1115,14 @@ class EngineeringAgent:
                         parsed_lim = _parse_context_limit_from_error(msg)
                         if parsed_lim:
                             self.compact_at_tokens = min(self.compact_at_tokens, int(parsed_lim * 0.72))
-                        if self.max_tokens_cap is None or self.max_tokens_cap > 8192:
+                        need_prompt_shrink = any(
+                            k in msg for k in ("input_token", "even without any output", "prompt contains")
+                        )
+                        if (self.max_tokens_cap is None or self.max_tokens_cap > 8192) and not need_prompt_shrink:
                             self.max_tokens_cap = 8192
                         else:
+                            if self.max_tokens_cap is None or self.max_tokens_cap > 8192:
+                                self.max_tokens_cap = 8192
                             await self.compact(messages, force=True)
                         continue
                     raise
@@ -1161,11 +1168,14 @@ class EngineeringAgent:
         # First evict excess live image_url payloads cleanly.
         prune_old_images(messages, max_images=min(2, self.cfg.max_images))
         cut = find_safe_compact_cut(messages, keep_recent=self.cfg.keep_recent_results)
+        if cut <= 2 and force:
+            cut = find_safe_compact_cut(messages, keep_recent=2)
         if cut <= 2:
             # Emergency unread tool truncation if single block dominates.
+            lim_chars = 2000 if force else 4000
             for m in messages[2:]:
-                if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 4000:
-                    m["content"] = clip(m["content"], 4000)
+                if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > lim_chars:
+                    m["content"] = clip(m["content"], lim_chars)
             self.last_real_tokens = 0
             self.last_real_msg_idx = 0
             return True
@@ -1178,9 +1188,10 @@ class EngineeringAgent:
         try:
             usable = self.usable_time_left()
             if usable is None or usable > 20.0:
+                sum_cap = min(48_000, max(16_000, self.compact_at_tokens))
                 sum_msgs = [
                     {"role": "system", "content": SUMMARY_PROMPT},
-                    {"role": "user", "content": format_dropped_for_summary(dropped, max_chars=48_000)},
+                    {"role": "user", "content": format_dropped_for_summary(dropped, max_chars=sum_cap)},
                 ]
                 sum_reply = await self.complete(sum_msgs, tools=None, role_label="compact", update_final=False)
                 summary_text = (sum_reply.content or "").strip()
@@ -1637,6 +1648,8 @@ class EngineeringAgent:
         last_pe_issues: list[str] = []
         backed_up = False
         length_cutoffs = 0
+        last_tool_sig: tuple[tuple[str, str], ...] | None = None
+        same_tool_streak = 0
         end_reason = "completed"
         last_summary = "No verified output generated yet."
 
@@ -1755,6 +1768,18 @@ class EngineeringAgent:
 
                 if reply.tool_calls:
                     length_cutoffs = 0
+                    cur_sig = tuple(
+                        (
+                            str((tc.get("function") or {}).get("name") or ""),
+                            str((tc.get("function") or {}).get("arguments") or "").strip(),
+                        )
+                        for tc in reply.tool_calls
+                    )
+                    if cur_sig == last_tool_sig:
+                        same_tool_streak += 1
+                    else:
+                        last_tool_sig = cur_sig
+                        same_tool_streak = 1
                     pending_imgs: list[PendingImage] = []
                     for tc in reply.tool_calls:
                         fn = tc.get("function") or {}
@@ -1764,7 +1789,21 @@ class EngineeringAgent:
                             pending_imgs.append(img)
                     if pending_imgs:
                         self._append_images_hysteresis(messages, pending_imgs)
+                    if same_tool_streak == 3:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "[LOOP BREAKER] You called the exact same tool and arguments 3 times in a row. "
+                                "Stop repeating identical commands; use targeted Python scripts (`grep`/page slices) "
+                                "on data already collected or generate your deliverables NOW."
+                            ),
+                        })
+                    elif same_tool_streak >= 6:
+                        end_reason = "loop_break"
+                        break
                     continue
+                last_tool_sig = None
+                same_tool_streak = 0
 
                 # Model ended turn without tool calls. First catch length cutoff / empty reply.
                 if reply.finish_reason == "length" or not (reply.content or "").strip():
@@ -1798,7 +1837,7 @@ class EngineeringAgent:
                     self.baseline_snapshot,
                     self.ledger,
                     timeout_sec=l1_tmo,
-                    require_deliverables=_instruction_expects_files(instruction),
+                    require_deliverables=_instruction_expects_files(self.session.instruction),
                 )
                 out_scripts = [
                     p for p in changed_paths

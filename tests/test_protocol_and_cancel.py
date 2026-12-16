@@ -209,7 +209,7 @@ class TestProtocolAndCancel(unittest.TestCase):
         self.assertTrue(all(u["model"] == "google-cloud/gemini-4-neon" for u in usages))
         logs = [e.get("text", "") for e in events if e.get("type") == "log"]
         self.assertTrue(any("[TELEM] start " in l for l in logs))
-        self.assertTrue(any("[TELEM] end " in l for l in logs))
+        self.assertTrue(any("[TELEM] end reason=completed" in l for l in logs))
 
     def test_cancel_returns_single_done_within_grace(self) -> None:
         async def _run_cancel() -> tuple[list[dict], float]:
