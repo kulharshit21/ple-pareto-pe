@@ -491,6 +491,25 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertFalse(ok_spill)
                     self.assertTrue(any("#SPILL!" in i for i in issues_spill))
 
+                    bad_py = Path(td2) / "solution.py"
+                    bad_py.write_text("def broken(:\n  pass\n", encoding="utf-8")
+                    ok_py, issues_py, _ = await pe_gate.run_layer1_audit(sess2, {}, agent2.ledger)
+                    self.assertFalse(ok_py)
+                    self.assertTrue(any("SyntaxError" in i for i in issues_py))
+
+                # Assert worker gets full MANAGE_FACTS_SCHEMA while PE remains read-only list schema
+                w_mf = next(t for t in agent2.worker_tools() if t["function"]["name"] == "manage_facts")
+                p_mf = next(t for t in agent2.pe_tools() if t["function"]["name"] == "manage_facts")
+                self.assertIn("record", w_mf["function"]["parameters"]["properties"]["action"]["enum"])
+                self.assertEqual(p_mf["function"]["parameters"]["properties"]["action"]["enum"], ["list"])
+
+                # Assert write_file & edit_file refuse binary Office/PDF/ZIP extensions (prevents BadZipFile)
+                wf_docx, _ = await agent2.run_tool("write_file", '{"path":"/tmp/out.docx","content":"plain text"}')
+                ef_xlsx, _ = await agent2.run_tool("edit_file", '{"path":"/tmp/out.xlsx","old_text":"a","new_text":"b"}')
+                self.assertFalse(json.loads(wf_docx)["ok"])
+                self.assertFalse(json.loads(ef_xlsx)["ok"])
+                self.assertFalse(vision.is_vision_capable("qwen3-8b-awq"))
+
                 # Test MCPHub.find_tools directly via mcp_find
                 agent2.mcp.schemas_by_server["eng_app_v2"] = [{
                     "name": "get_pipe_sizing",

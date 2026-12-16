@@ -157,7 +157,7 @@ def _check_one(p, label):
                             issues.append(f"Workbook error token {tok} found in {label} ({m})")
                             break
         except Exception as exc:
-            issues.append(f"Corrupted workbook {label}: {type(exc).__name__}: {exc}")
+            issues.append(f"Corrupted workbook {label} (must generate via openpyxl, never write_file text): {type(exc).__name__}: {exc}")
     elif ext == ".docx":
         try:
             with zipfile.ZipFile(p, "r") as zf:
@@ -169,7 +169,13 @@ def _check_one(p, label):
                     if not texts:
                         issues.append(f"Empty DOCX document body: {label}")
         except Exception as exc:
-            issues.append(f"Corrupted DOCX {label}: {type(exc).__name__}: {exc}")
+            issues.append(f"Corrupted DOCX {label} (plain text was written instead of OpenXML ZIP — delete and regenerate via bash + python-docx, never write_file): {type(exc).__name__}: {exc}")
+    elif ext == ".py":
+        try:
+            with open(p, "rb") as f:
+                compile(f.read(), p, "exec")
+        except SyntaxError as exc:
+            issues.append(f"Python SyntaxError in deliverable script {label} line {exc.lineno}: {exc.msg}")
     elif ext == ".json":
         try:
             with open(p, "r", encoding="utf-8") as f:

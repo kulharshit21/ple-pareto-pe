@@ -107,9 +107,10 @@ SYSTEM_PROMPT = (
     "CAD/IFC, and PDFs via `view_pdf`/`pdftotext`) before finalizing — never stop after reading only a narrow subset. "
     "Always write deliverables inside the authoritative task `workdir` (or the exact path stated in the prompt), "
     "never a parent folder above `workdir`.\n"
-    "2. Read specs, schedules, emails, and drawings systematically. On PDF sheets or images, call `view_pdf` / "
-    "`view_image` (with normalized `crop_box`) directly — avoid writing custom `/tmp/crop.py` loops or zooming "
-    "into the same sheet repeatedly; record governing values and hard constraints immediately via `manage_facts`.\n"
+    "2. Read specs, schedules, emails, and drawings systematically. On PDF sheets or drawings, use your available "
+    "visual inspection tools (`view_pdf`/`view_image` when enabled) or `pdftotext`/`pypdf` via `bash` — avoid "
+    "custom `/tmp/crop.py` loops or zooming into the same sheet repeatedly; record governing values and hard "
+    "constraints immediately via `manage_facts`.\n"
     "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
     "Python via `bash` (never guess arithmetic or convert IP/SI units mentally). Verify 1-based Excel/CSV row "
     "numbers vs 0-based time/step indices (e.g., row 177 when t=0 starts on row 2 equals t=176), exact threshold "
@@ -895,6 +896,9 @@ class EngineeringAgent:
         self.wrapup_warned = False
         self.milestone_stage = 0
         self.vision_calls_by_path: dict[str, int] = {}
+        self.bash_calls_done = 0
+        self.last_bash_turn = -1
+        self.last_script_write_turn = -1
 
     async def close(self) -> None:
         if self._owns_client:
@@ -927,7 +931,7 @@ class EngineeringAgent:
         if self.cfg.enable_vision and not self.vision_runtime_disabled:
             tools.extend([VIEW_IMAGE_SCHEMA, VIEW_PDF_SCHEMA])
         if self.cfg.enable_ledger:
-            tools.append(MANAGE_FACTS_LIST_SCHEMA)
+            tools.append(MANAGE_FACTS_SCHEMA)
         tools.extend(self.mcp.direct_tools)
         return tools
 
@@ -1188,6 +1192,8 @@ class EngineeringAgent:
             cmd = str(args.get("command") or "")
             tmo = self.exec_timeout(args.get("timeout_sec"))
             res = await self.session.exec(cmd, timeout_sec=tmo)
+            self.bash_calls_done += 1
+            self.last_bash_turn = self.turns
             return clip(json.dumps(res), self.cfg.tool_result_chars), None
 
         if name == "read_file":
@@ -1227,15 +1233,35 @@ class EngineeringAgent:
 
         if name == "write_file":
             path = str(args.get("path") or "").strip()
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".zip", ".png", ".jpg", ".jpeg"):
+                return json.dumps({
+                    "ok": False,
+                    "error": (
+                        f"Cannot use text write_file on binary Office/PDF/ZIP/image file ({path}) — writing plain "
+                        "text creates a corrupt BadZipFile! Generate binary deliverables via bash + python3 "
+                        "(e.g., python-docx / openpyxl / reportlab / zipfile)."
+                    ),
+                }), None
             content = str(args.get("content") or "")
             try:
                 n = await self.session.write_file(path, content)
+                if ext == ".py":
+                    self.last_script_write_turn = self.turns
                 return json.dumps({"ok": True, "path": path, "bytes_written": n}), None
             except Exception as exc:
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
 
         if name == "edit_file":
             path = str(args.get("path") or "").strip()
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".zip", ".png", ".jpg", ".jpeg"):
+                return json.dumps({
+                    "ok": False,
+                    "error": (
+                        f"Cannot use text edit_file on binary Office/PDF/ZIP/image file ({path}); regenerate via bash + python3."
+                    ),
+                }), None
             old_t = str(args.get("old_text") or "")
             new_t = str(args.get("new_text") or "")
             try:
@@ -1248,6 +1274,8 @@ class EngineeringAgent:
                     return json.dumps({"ok": False, "error": f"old_text matched {cnt} times; include context"}), None
                 updated = txt.replace(old_t, new_t, 1)
                 n = await self.session.write_file(path, updated)
+                if ext == ".py":
+                    self.last_script_write_turn = self.turns
                 return json.dumps({"ok": True, "path": path, "bytes_written": n}), None
             except Exception as exc:
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
@@ -1520,6 +1548,11 @@ class EngineeringAgent:
                 await emit_telem(self.session, "manifest", ok="false", err=mstats.get("error", "failed"))
 
         sys_text = SYSTEM_PROMPT + (SANDBOX_PROMPT_NOTE if self.cfg.enable_sandbox else "")
+        if not self.cfg.enable_vision or self.vision_runtime_disabled:
+            sys_text += (
+                "\nNote: Vision image tools are disabled for this model/session; inspect PDFs with "
+                "`pdftotext`/`pypdf` via `bash` and never invoke `view_image` or `view_pdf`."
+            )
         wd = getattr(self.session, "workdir", "") or ""
         user_text = self.session.instruction
         if wd:
@@ -1687,6 +1720,16 @@ class EngineeringAgent:
                     self.ledger,
                     timeout_sec=l1_tmo,
                 )
+                out_scripts = [
+                    p for p in changed_paths
+                    if p.endswith(".py") and ("/output/" in p.replace("\\", "/") or "/submission/" in p.replace("\\", "/"))
+                ]
+                if out_scripts and (self.bash_calls_done == 0 or self.last_script_write_turn > self.last_bash_turn):
+                    l1_ok = False
+                    l1_issues.append(
+                        f"Executable deliverable script ({out_scripts[0]}) modified without subsequent bash verification: "
+                        "run it via bash to confirm exit_code=0 and audit generated artifacts (e.g. eh.audit_ifc_summary) first."
+                    )
                 await emit_telem(self.session, "gate_l1", **{"pass": l1_ok, "issues": len(l1_issues)})
                 if not l1_ok:
                     await self.session.log("[gate_l1] " + " | ".join(str(x)[:160] for x in l1_issues[:8]))
