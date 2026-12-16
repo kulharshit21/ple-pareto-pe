@@ -1500,12 +1500,17 @@ class EngineeringAgent:
                     end_reason = "deadline"
                     break
 
+                wrap_warn_sec = (
+                    min(900.0, max(120.0, self.total_budget_sec * 0.10))
+                    if self.total_budget_sec is not None
+                    else 120.0
+                )
                 if (
                     not self.wrapup_warned
                     and usable is not None
                     and self.total_budget_sec is not None
                     and self.total_budget_sec >= 300
-                    and usable <= 120.0
+                    and usable <= wrap_warn_sec
                 ):
                     self.wrapup_warned = True
                     messages.append({
