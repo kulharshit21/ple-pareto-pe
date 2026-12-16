@@ -366,7 +366,8 @@ def estimate_message_tokens(msg: dict[str, Any]) -> int:
     if "tool_calls" in msg:
         chars += len(json.dumps(msg["tool_calls"]))
     if "reasoning_content" in msg and msg["reasoning_content"]:
-        chars += len(str(msg["reasoning_content"]))
+        # Prior-turn reasoning_content is not retained/billed in OpenAI/Nemotron/DeepSeek prompts across turns.
+        chars += len(str(msg["reasoning_content"])) // 8
     if "thinking_blocks" in msg and msg["thinking_blocks"]:
         chars += len(json.dumps(msg["thinking_blocks"]))
     return (chars // 4) + image_tokens
@@ -1093,12 +1094,11 @@ class EngineeringAgent:
         raise last_exc
 
     def current_context_tokens(self, messages: list[dict[str, Any]]) -> int:
-        """Estimate live context tokens using exact API prompt_tokens + new message deltas."""
-        heuristic = estimate_tokens(messages)
+        """Return live context tokens: authoritative API prompt_tokens + new delta when calibrated."""
         if self.last_real_tokens > 0 and self.last_real_msg_idx <= len(messages):
             delta = estimate_tokens(messages[self.last_real_msg_idx :])
-            return max(heuristic, self.last_real_tokens + delta)
-        return heuristic
+            return self.last_real_tokens + delta
+        return estimate_tokens(messages)
 
     async def compact(self, messages: list[dict[str, Any]], force: bool = False) -> bool:
         """Compact older turn history at safe tool boundaries while injecting ledger summary."""
@@ -1545,7 +1545,7 @@ class EngineeringAgent:
                     except Exception:
                         pass
 
-                if self.cfg.enable_obs_mask:
+                if self.cfg.enable_obs_mask and self.last_real_tokens > 0:
                     est_tok = self.current_context_tokens(messages)
                     if est_tok >= self.next_mask_est:
                         mres = mask_observations_batch(

@@ -242,10 +242,11 @@ def mask_observations_batch(
     store: ObservationStore,
     keep_recent_results: int = 12,
     min_chars: int = OBS_MASK_MIN_CHARS,
+    min_batch_freed_chars: int = 8000,
 ) -> dict[str, Any]:
-    """Batch-mask resolved older verbose tool outputs while shielding errors during active debugging."""
+    """Batch-mask older verbose tool outputs only when total reclaimable chars justify one KV reset."""
     if len(messages) <= 4:
-        return {"masked": 0, "freed_chars": 0, "freed_est_tok": 0, "debug_shield": False}
+        return {"masked": 0, "freed_chars": 0, "freed_est_tok": 0, "debug_shield": False, "eligible_chars": 0}
 
     # Map tool_call_id -> tool name for selective exemption (e.g. manage_facts).
     id_to_tool: dict[str, str] = {}
@@ -268,8 +269,8 @@ def mask_observations_batch(
     )
 
     protected_start = max(2, len(messages) - max(4, keep_recent_results))
-    masked = 0
-    freed_chars = 0
+    candidates: list[tuple[int, str, str, str]] = []
+    total_eligible_freed = 0
     for i in range(2, protected_start):
         msg = messages[i]
         if msg.get("role") != "tool":
@@ -285,15 +286,38 @@ def mask_observations_batch(
         if debug_shield and looks_like_error_output(content):
             continue
 
-        ref_id = store.store(content)
         key = store.summarize_key(tname, content)
+        est_id = f"obs_{store._seq + len(candidates) + 1:04d}"
+        est_stub = (
+            f"[Obs:{est_id} elided ({len(content)} chars, tool={tname}). "
+            f"Key: {key} | Retrieve full output via read_file(path='obs://{est_id}')]"
+        )
+        gain = len(content) - len(est_stub)
+        if gain > 0:
+            candidates.append((i, tname, content, key))
+            total_eligible_freed += gain
+
+    # Amortize KV-cache invalidation: skip micro-masks (<8k chars by default) and wait for a real batch.
+    if not candidates or total_eligible_freed < min_batch_freed_chars:
+        return {
+            "masked": 0,
+            "freed_chars": 0,
+            "freed_est_tok": 0,
+            "debug_shield": debug_shield,
+            "eligible_chars": total_eligible_freed,
+        }
+
+    masked = 0
+    freed_chars = 0
+    for i, tname, content, key in candidates:
+        ref_id = store.store(content)
         stub = (
             f"[Obs:{ref_id} elided ({len(content)} chars, tool={tname}). "
             f"Key: {key} | Retrieve full output via read_file(path='obs://{ref_id}')]"
         )
         if len(stub) < len(content):
             freed_chars += len(content) - len(stub)
-            msg["content"] = stub
+            messages[i]["content"] = stub
             masked += 1
 
     return {
@@ -301,4 +325,5 @@ def mask_observations_batch(
         "freed_chars": freed_chars,
         "freed_est_tok": freed_chars // 4,
         "debug_shield": debug_shield,
+        "eligible_chars": total_eligible_freed,
     }

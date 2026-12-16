@@ -269,8 +269,14 @@ class TestLLMAndCompaction(unittest.TestCase):
                 {"role": "user", "content": "recent3"},
             ]
             store = ObservationStore()
-            # With recent error in last 3 tool messages, debug_shield activates and shields c3 error!
-            res_dbg = mask_observations_batch(mask_msgs, store, keep_recent_results=4)
+            # MS-014 invariant: default min_batch_freed_chars=8000 refuses <8k micro-masks to protect KV cache.
+            res_skip = mask_observations_batch(mask_msgs, store, keep_recent_results=4)
+            self.assertEqual(res_skip["masked"], 0)
+            self.assertGreater(res_skip["eligible_chars"], 2000)
+            self.assertIn("LINE_HEADER", mask_msgs[3]["content"])
+
+            # With min_batch_freed_chars=0 + recent error in last 3 tool messages, debug_shield activates and shields c3 error!
+            res_dbg = mask_observations_batch(mask_msgs, store, keep_recent_results=4, min_batch_freed_chars=0)
             self.assertTrue(res_dbg["debug_shield"])
             self.assertEqual(res_dbg["masked"], 1)  # c1 masked, c2 (manage_facts) skipped, c3 (error) shielded
             self.assertIn("[Obs:obs_0001", mask_msgs[3]["content"])
@@ -290,10 +296,42 @@ class TestLLMAndCompaction(unittest.TestCase):
                 {"role": "assistant", "content": None, "tool_calls": [{"id": "r3", "function": {"name": "bash", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "r3", "content": '{"exit_code": 0, "output": "verified 2"}'},
             ])
-            res_clean = mask_observations_batch(mask_msgs, store, keep_recent_results=4)
+            res_clean = mask_observations_batch(mask_msgs, store, keep_recent_results=4, min_batch_freed_chars=0)
             self.assertFalse(res_clean["debug_shield"])
             self.assertEqual(res_clean["masked"], 1)
             self.assertIn("[Obs:obs_0002", mask_msgs[7]["content"])
+
+            # 3) MS-014: current_context_tokens must trust calibrated API prompt_tokens over stale reasoning_content
+            agent.last_real_tokens = 32_000
+            agent.last_real_msg_idx = 2
+            cal_msgs = [
+                {"role": "system", "content": "s"},
+                {"role": "assistant", "content": "ok", "reasoning_content": "R" * 160_000},
+                {"role": "user", "content": "next step"},
+            ]
+            est_cal = agent.current_context_tokens(cal_msgs)
+            self.assertLess(est_cal, 32_200)
+            self.assertGreaterEqual(est_cal, 32_000)
+            agent.last_real_tokens = 0
+            est_heur = agent.current_context_tokens(cal_msgs)
+            self.assertLess(est_heur, 10_000)
+
+            # Batch masking fires once cumulative reclaimable chars reach default 8000-char gate
+            batch_msgs = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "b1", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "b1", "content": "A" * 5000},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "b2", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "b2", "content": "B" * 5000},
+                {"role": "assistant", "content": "tail1"},
+                {"role": "user", "content": "tail2"},
+                {"role": "assistant", "content": "tail3"},
+                {"role": "user", "content": "tail4"},
+            ]
+            res_batch = mask_observations_batch(batch_msgs, store, keep_recent_results=4)
+            self.assertEqual(res_batch["masked"], 2)
+            self.assertGreaterEqual(res_batch["freed_chars"], 8000)
 
         asyncio.run(_run())
 
