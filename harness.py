@@ -1489,6 +1489,7 @@ class EngineeringAgent:
         l1_retries = 0
         pe_reviews_done = 0
         backed_up = False
+        length_cutoffs = 0
         end_reason = "completed"
         last_summary = "No verified output generated yet."
 
@@ -1584,6 +1585,7 @@ class EngineeringAgent:
                     self.session.final_message = last_summary[-4000:]
 
                 if reply.tool_calls:
+                    length_cutoffs = 0
                     pending_imgs: list[PendingImage] = []
                     for tc in reply.tool_calls:
                         fn = tc.get("function") or {}
@@ -1615,8 +1617,18 @@ class EngineeringAgent:
 
                 # Model ended turn without tool calls. First catch length cutoff / empty reply.
                 if reply.finish_reason == "length" or not (reply.content or "").strip():
-                    messages.append({"role": "user", "content": "Continue completing the task and verify all deliverables."})
+                    if reply.finish_reason == "length":
+                        length_cutoffs += 1
+                        if length_cutoffs >= 2 and self.effort_override in ("DEFAULT", "high", "max"):
+                            self.effort_override = "medium"
+                        messages.append({
+                            "role": "user",
+                            "content": "Previous output hit the token length ceiling; keep reasoning brief and call tools or finalize concisely.",
+                        })
+                    else:
+                        messages.append({"role": "user", "content": "Continue completing the task and verify all deliverables."})
                     continue
+                length_cutoffs = 0
 
                 # Pillar 5 Closing Gate (L1 + optional L2)
                 if self.cfg.enable_pe_mode == "0":
