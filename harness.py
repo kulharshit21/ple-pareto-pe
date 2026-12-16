@@ -581,7 +581,12 @@ class _DeltaAccumulator:
             self.content_parts.append(content)
             text_added = content
 
-        rc = getattr(delta, "reasoning_content", None) or d_extra.get("reasoning_content")
+        rc = (
+            getattr(delta, "reasoning_content", None)
+            or d_extra.get("reasoning_content")
+            or getattr(delta, "reasoning", None)
+            or d_extra.get("reasoning")
+        )
         if rc:
             self.reasoning_parts.append(str(rc))
 
@@ -871,7 +876,8 @@ class EngineeringAgent:
         self.compact_at_tokens = default_compact_at(cfg.model)
         self.mask_at_tokens = max(20_000, int(self.compact_at_tokens * 0.70))
         self.next_mask_est = self.mask_at_tokens
-        self.max_tokens_cap: int | None = None
+        out_cap = _env_int("PLE_MAX_OUTPUT_TOKENS", 0, lo=0)
+        self.max_tokens_cap: int | None = out_cap if out_cap >= 1024 else None
         self.effort_override: str | None = "DEFAULT"
         self.use_legacy_max_tokens = False
         self.use_responses_api = False
