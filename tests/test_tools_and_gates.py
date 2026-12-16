@@ -600,6 +600,40 @@ class TestToolsAndGates(unittest.TestCase):
                 self.assertEqual(len(blind_issues), 1)
                 self.assertIn("Verified calculation defect", blind_issues[0])
 
+                # Test empty bash guard (never calls session.exec), ZIP member rebuild hint, & worker turn cap
+                prev_exec = len(sess.exec_calls)
+                empty_bash, _ = await agent2.run_tool("bash", '{"command": "   "}')
+                self.assertFalse(json.loads(empty_bash)["ok"])
+                self.assertEqual(len(sess.exec_calls), prev_exec)
+
+                with tempfile.TemporaryDirectory() as td_zip:
+                    sess_z = _MockSession(Path(td_zip))
+                    bad_z = Path(td_zip) / "submission_json.zip"
+                    with _zf.ZipFile(bad_z, "w") as zf:
+                        zf.writestr("temporary_works.json", "{bad json")
+                    ok_zj, issues_zj, _ = await pe_gate.run_layer1_audit(sess_z, {}, agent2.ledger)
+                    self.assertFalse(ok_zj)
+                    self.assertIn("rebuild submission_json.zip", "\n".join(issues_zj))
+
+                class _InfiniteBashAgent(harness.EngineeringAgent):
+                    async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
+                        return harness.LLMReply(
+                            content="",
+                            tool_calls=[{
+                                "id": f"b_{self.turns}",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": json.dumps({"command": "echo loop"})},
+                            }],
+                        )
+
+                with tempfile.TemporaryDirectory() as td_loop:
+                    sess_loop = _MockSession(Path(td_loop))
+                    loop_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 3})
+                    loop_agent = _InfiniteBashAgent(sess_loop, loop_cfg, client=object())  # type: ignore[arg-type]
+                    await loop_agent.solve()
+                    self.assertEqual(loop_agent.turns, 3)
+                    self.assertTrue(loop_agent.turn_wrapup_warned)
+
         asyncio.run(_run())
 
 

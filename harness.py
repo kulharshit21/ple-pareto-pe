@@ -69,6 +69,7 @@ DEFAULT_MAX_IMAGES = 3
 DEFAULT_FINISH_MARGIN_SEC = 180
 DEFAULT_PE_CUTOFF_SEC = 600
 DEFAULT_PE_MAX_TURNS = 10
+DEFAULT_MAX_WORKER_TURNS = 240
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 
@@ -288,6 +289,7 @@ class HarnessConfig:
     finish_margin_sec: int
     pe_cutoff_sec: int
     enable_obs_mask: bool = True
+    max_worker_turns: int = DEFAULT_MAX_WORKER_TURNS
 
     @classmethod
     def from_env(cls) -> HarnessConfig:
@@ -320,6 +322,7 @@ class HarnessConfig:
             finish_margin_sec=_env_int("PLE_FINISH_MARGIN_SEC", DEFAULT_FINISH_MARGIN_SEC, lo=5),
             pe_cutoff_sec=_env_int("PLE_PE_CUTOFF_SEC", DEFAULT_PE_CUTOFF_SEC, lo=30),
             enable_obs_mask=_env_flag("PLE_ENABLE_OBS_MASK", "1") not in ("0", "false", "off", "no"),
+            max_worker_turns=_env_int("PLE_MAX_WORKER_TURNS", DEFAULT_MAX_WORKER_TURNS, lo=1),
         )
 
     def flags_slug(self) -> str:
@@ -917,6 +920,7 @@ class EngineeringAgent:
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
+        self.turn_wrapup_warned = False
         self.milestone_stage = 0
         self.vision_calls_by_path: dict[str, int] = {}
         self.bash_calls_done = 0
@@ -1222,7 +1226,10 @@ class EngineeringAgent:
             return json.dumps({"ok": False, "error": f"tool {name!r} forbidden in read-only PE review mode"}), None
 
         if name == "bash":
-            cmd = str(args.get("command") or "")
+            raw_cmd = args.get("command")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                return json.dumps({"ok": False, "error": "bash `command` must be a non-empty shell string."}), None
+            cmd = raw_cmd
             tmo = self.exec_timeout(args.get("timeout_sec"))
             res = await self.session.exec(cmd, timeout_sec=tmo)
             self.bash_calls_done += 1
@@ -1639,6 +1646,22 @@ class EngineeringAgent:
                 if usable is not None and usable <= 1.0:
                     end_reason = "deadline"
                     break
+                if self.turns >= self.cfg.max_worker_turns:
+                    end_reason = "max_turns"
+                    break
+
+                turn_warn_at = max(1, int(self.cfg.max_worker_turns * 0.85))
+                if not self.turn_wrapup_warned and self.cfg.max_worker_turns >= 3 and self.turns >= turn_warn_at:
+                    self.turn_wrapup_warned = True
+                    rem_turns = max(1, self.cfg.max_worker_turns - self.turns)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[TURN BUDGET WARNING] Turn {self.turns}/{self.cfg.max_worker_turns} reached "
+                            f"({rem_turns} turn(s) remaining). Stop exploratory reads, finalize and verify "
+                            "all deliverable files on disk immediately, and conclude cleanly."
+                        ),
+                    })
 
                 wrap_warn_sec = (
                     min(900.0, max(120.0, self.total_budget_sec * 0.10))

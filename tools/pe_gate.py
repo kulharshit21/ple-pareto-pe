@@ -319,7 +319,10 @@ def _check_one(p, label):
                         dst = os.path.join(tmp_z, os.path.basename(m) or "member")
                         with zf.open(info, "r") as src_f, open(dst, "wb") as dst_f:
                             shutil.copyfileobj(src_f, dst_f)
+                        n_before = len(issues)
                         _check_one(dst, f"{label}!/{m}")
+                        if len(issues) > n_before:
+                            issues[-1] += f" (rebuild {os.path.basename(label)} on disk after fixing member '{m}')"
         except Exception as exc:
             issues.append(f"Corrupted ZIP deliverable {label}: {type(exc).__name__}: {exc}")
         finally:
