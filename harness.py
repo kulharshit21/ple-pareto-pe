@@ -44,6 +44,7 @@ from tools.manifest import build_workspace_manifest
 from tools.pe_gate import (
     PE_SYSTEM_PROMPT,
     backup_deliverables,
+    collect_snapshot,
     filter_readonly_mcp_tools,
     parse_pe_verdict,
     restore_zero_byte_deliverables,
@@ -880,6 +881,7 @@ class EngineeringAgent:
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
+        self.milestone_nudged = False
         self.vision_calls_by_path: dict[str, int] = {}
 
     async def close(self) -> None:
@@ -1511,6 +1513,26 @@ class EngineeringAgent:
                             "run quick sanity checks, and conclude."
                         ),
                     })
+
+                if not self.milestone_nudged and self.turns >= 100 and self.cfg.enable_pe_mode != "0":
+                    self.milestone_nudged = True
+                    try:
+                        snap_now = await collect_snapshot(self.session, timeout_sec=min(12, self.exec_timeout(12)))
+                        changed_now = list(snap_now.get("changed") or []) if isinstance(snap_now, dict) and snap_now.get("diff_mode") else []
+                        has_out = any(
+                            ("/output" in p or p.endswith((".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".py")))
+                            for p in changed_now
+                        )
+                        if snap_now.get("diff_mode") and not has_out:
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "[MILESTONE CHECK] ~100 turns elapsed without deliverable files created in `workdir`. "
+                                    "Write/package an initial complete deliverable on disk now and verify it iteratively."
+                                ),
+                            })
+                    except Exception:
+                        pass
 
                 if self.cfg.enable_obs_mask:
                     est_tok = self.current_context_tokens(messages)

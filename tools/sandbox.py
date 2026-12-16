@@ -295,7 +295,7 @@ def audit_docx(path: str) -> dict:
 
 
 def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
-    """Fast regex/line audit for IFC schema and key spatial/MEP entity counts."""
+    """Audit IFC schema, key entities, and full EXPRESS validation when ifcopenshell is installed."""
     if not os.path.isfile(path):
         return {"ok": False, "error": f"file not found: {path}"}
     with open(path, "rb") as f:
@@ -306,7 +306,29 @@ def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
         c = len(re.findall(r"=\s*" + ent + r"\b", text, flags=re.I))
         if c:
             counts[ent] = c
-    return {"ok": bool(schema_m), "path": path, "schema": schema_m.group(1) if schema_m else None, "sampled_entities": counts}
+    out = {"ok": bool(schema_m), "path": path, "schema": schema_m.group(1) if schema_m else None, "sampled_entities": counts}
+    try:
+        import ifcopenshell  # type: ignore
+        import ifcopenshell.validate  # type: ignore
+        model = ifcopenshell.open(path)
+        jlog = ifcopenshell.validate.json_logger()
+        ifcopenshell.validate.validate(model, jlog, express_rules=True)
+        stmts = getattr(jlog, "statements", None) or []
+        out["express_valid"] = len(stmts) == 0
+        out["express_error_count"] = len(stmts)
+        if stmts:
+            out["ok"] = False
+            out["express_sample_errors"] = [
+                str(s.get("message") if isinstance(s, dict) else s).replace("\n", " ")[:220]
+                for s in stmts[:5]
+            ]
+    except ImportError:
+        out["express_valid"] = None
+    except Exception as exc:
+        out["ok"] = False
+        out["express_valid"] = False
+        out["express_error"] = f"{type(exc).__name__}: {exc}"
+    return out
 '''
 
 SANDBOX_PROMPT_NOTE = (

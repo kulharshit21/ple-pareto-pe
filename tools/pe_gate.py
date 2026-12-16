@@ -88,20 +88,21 @@ print(json.dumps({"diff_mode": False, "snap": snap}, separators=(",", ":")))
 """
 
 _L1_CHECK_FILES_SCRIPT = r"""
-import json, os, sys, zipfile
+import json, os, shutil, sys, tempfile, time, zipfile
 from xml.etree import ElementTree as ET
 
+t0 = time.monotonic()
 paths = json.loads(sys.argv[1])
 err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
 issues = []
 
-for p in paths:
-    if not os.path.isfile(p):
-        continue
+def _check_one(p, label):
+    if time.monotonic() - t0 > 22.0 or not os.path.isfile(p):
+        return
     sz = os.path.getsize(p)
     if sz == 0:
-        issues.append(f"Empty 0-byte deliverable: {p}")
-        continue
+        issues.append(f"Empty 0-byte deliverable: {label}")
+        return
     ext = os.path.splitext(p)[1].lower()
     if ext in (".xlsx", ".xlsm"):
         try:
@@ -111,28 +112,94 @@ for p in paths:
                         txt = zf.read(m).decode("utf-8", "ignore")
                         for tok in err_tokens:
                             if tok in txt:
-                                issues.append(f"Workbook error token {tok} found in {p} ({m})")
+                                issues.append(f"Workbook error token {tok} found in {label} ({m})")
                                 break
         except Exception as exc:
-            issues.append(f"Corrupted workbook {p}: {type(exc).__name__}: {exc}")
+            issues.append(f"Corrupted workbook {label}: {type(exc).__name__}: {exc}")
     elif ext == ".docx":
         try:
             with zipfile.ZipFile(p, "r") as zf:
                 if "word/document.xml" not in zf.namelist():
-                    issues.append(f"Invalid DOCX (missing word/document.xml): {p}")
+                    issues.append(f"Invalid DOCX (missing word/document.xml): {label}")
                 else:
                     root = ET.fromstring(zf.read("word/document.xml"))
                     texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
                     if not texts:
-                        issues.append(f"Empty DOCX document body: {p}")
+                        issues.append(f"Empty DOCX document body: {label}")
         except Exception as exc:
-            issues.append(f"Corrupted DOCX {p}: {type(exc).__name__}: {exc}")
+            issues.append(f"Corrupted DOCX {label}: {type(exc).__name__}: {exc}")
     elif ext == ".json":
         try:
             with open(p, "r", encoding="utf-8") as f:
                 json.load(f)
         except Exception as exc:
-            issues.append(f"Invalid JSON deliverable {p}: {type(exc).__name__}: {exc}")
+            issues.append(f"Invalid JSON deliverable {label}: {type(exc).__name__}: {exc}")
+    elif ext == ".pdf":
+        with open(p, "rb") as f:
+            hdr = f.read(16)
+        if sz < 64 or not hdr.startswith(b"%PDF-"):
+            issues.append(f"Invalid or corrupt PDF header in {label}")
+    elif ext == ".ifc":
+        try:
+            import ifcopenshell  # type: ignore
+            import ifcopenshell.validate  # type: ignore
+            model = ifcopenshell.open(p)
+            jlog = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(model, jlog, express_rules=True)
+            stmts = getattr(jlog, "statements", None) or []
+            if stmts:
+                first_msg = str(stmts[0].get("message") if isinstance(stmts[0], dict) else stmts[0]).replace("\n", " ")[:220]
+                issues.append(f"IFC EXPRESS schema validation failed ({len(stmts)} error(s)) in {label}; first: {first_msg}")
+        except ImportError:
+            with open(p, "rb") as f:
+                txt = f.read(2048).decode("utf-8", "ignore")
+            if "ISO-10303-21" not in txt or "FILE_SCHEMA" not in txt:
+                issues.append(f"Invalid IFC header in {label}")
+        except Exception as exc:
+            issues.append(f"Invalid IFC deliverable {label}: {type(exc).__name__}: {exc}")
+    elif ext == ".dxf":
+        try:
+            import ezdxf  # type: ignore
+            doc = ezdxf.readfile(p)
+            auditor = doc.audit()
+            if getattr(auditor, "errors", None):
+                issues.append(f"DXF audit errors ({len(auditor.errors)}) in {label}: {str(auditor.errors[0])[:180]}")
+        except ImportError:
+            pass
+        except Exception as exc:
+            issues.append(f"Corrupted DXF {label}: {type(exc).__name__}: {exc}")
+    elif ext == ".zip":
+        tmp_z = None
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    issues.append(f"ZIP CRC error on member '{bad}' in {label}")
+                    return
+                names = [n for n in zf.namelist() if not n.endswith("/")]
+                if not names:
+                    issues.append(f"Empty ZIP deliverable: {label}")
+                    return
+                check_exts = (".xlsx", ".xlsm", ".docx", ".json", ".pdf", ".ifc", ".dxf")
+                targets = [n for n in names if os.path.splitext(n)[1].lower() in check_exts][:30]
+                if targets:
+                    tmp_z = tempfile.mkdtemp(prefix="_ple_l1_zip_")
+                    for m in targets:
+                        info = zf.getinfo(m)
+                        if info.file_size > 25 * 1024 * 1024:
+                            continue
+                        dst = os.path.join(tmp_z, os.path.basename(m) or "member")
+                        with zf.open(info, "r") as src_f, open(dst, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        _check_one(dst, f"{label}!/{m}")
+        except Exception as exc:
+            issues.append(f"Corrupted ZIP deliverable {label}: {type(exc).__name__}: {exc}")
+        finally:
+            if tmp_z:
+                shutil.rmtree(tmp_z, ignore_errors=True)
+
+for path_item in paths:
+    _check_one(path_item, path_item)
 
 print(json.dumps({"ok": len(issues) == 0, "issues": issues}))
 """

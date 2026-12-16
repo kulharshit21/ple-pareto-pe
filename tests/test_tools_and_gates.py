@@ -453,6 +453,22 @@ class TestToolsAndGates(unittest.TestCase):
                     vtxt, _ = await agent2.run_tool("view_image", json.dumps({"path": str(png_sheet)}))
                 self.assertIn("Inspected 'plan.png' 5 times", vtxt)
 
+                # Test Layer 1 catching nested #DIV/0! xlsx inside .zip + bad IFC/PDF deliverables
+                zip_bad = Path(td) / "submission.zip"
+                with _zf.ZipFile(zip_bad, "w") as zf:
+                    zf.write(bad_xlsx, arcname="nested/deliverable.xlsx")
+                bad_ifc = Path(td) / "model.ifc"
+                bad_ifc.write_text("NOT_A_VALID_IFC_STEP_HEADER", encoding="utf-8")
+                bad_pdf = Path(td) / "drawing.pdf"
+                bad_pdf.write_bytes(b"NOTPDF")
+                l1_zip_ok, l1_zip_issues, _ = await pe_gate.run_layer1_audit(sess, {}, agent2.ledger)
+                self.assertFalse(l1_zip_ok)
+                joined = "\n".join(l1_zip_issues)
+                self.assertIn("#DIV/0!", joined)
+                self.assertIn("submission.zip!/nested/deliverable.xlsx", joined)
+                self.assertIn("IFC", joined)
+                self.assertIn("PDF", joined)
+
         asyncio.run(_run())
 
 
