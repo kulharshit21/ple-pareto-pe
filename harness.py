@@ -1554,9 +1554,10 @@ class EngineeringAgent:
                             keep_recent_results=self.cfg.keep_recent_results,
                         )
                         if mres["masked"] > 0:
+                            post_est = max(0, est_tok - int(mres.get("freed_est_tok", 0)))
                             self.last_real_tokens = 0
                             self.last_real_msg_idx = 0
-                            self.next_mask_est = self.mask_at_tokens
+                            self.next_mask_est = max(self.mask_at_tokens, post_est + 10_000)
                             await emit_telem(self.session, "obs_mask", **mres)
                         else:
                             self.next_mask_est = est_tok + 12_000
