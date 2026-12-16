@@ -442,9 +442,48 @@ class TestToolsAndGates(unittest.TestCase):
 
                 cap_agent = _PromptCapturePE(sess, pe_cfg, client=object())  # type: ignore[arg-type]
                 cap_agent.manifest_text = "<workspace_index>\n  project/spec.pdf\n</workspace_index>"
-                cap_ok, _ = await cap_agent._run_layer2_pe_review("Check spec", [str(docx_p)], "Done.")
+                cap_ok, _ = await cap_agent._run_layer2_pe_review(
+                    "Check spec",
+                    [str(docx_p)],
+                    "Done.",
+                    prior_issues=["Fix time crossing to 176 min"],
+                )
                 self.assertTrue(cap_ok)
                 self.assertIn("project/spec.pdf", captured_pe_prompts[0])
+                self.assertIn("Prior PE Audit Defects", captured_pe_prompts[0])
+                self.assertIn("176 min", captured_pe_prompts[0])
+
+                env_cfg = harness.HarnessConfig.from_env()
+                self.assertEqual(env_cfg.max_pe_reviews, 2)
+                self.assertEqual(env_cfg.max_l1_retries, 3)
+
+                # Test valid IFERROR formula referencing "#N/A" inside <f> does not false-positive L1
+                with tempfile.TemporaryDirectory() as td2:
+                    sess2 = _MockSession(Path(td2))
+                    iferr_xlsx = Path(td2) / "safe_formula.xlsx"
+                    sheet_xml = (
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        '<row r="1"><c r="A1" t="s"><f>IFERROR(1/0,"#N/A")</f><v>OK</v></c></row>'
+                        "</sheetData></worksheet>"
+                    )
+                    with _zf.ZipFile(iferr_xlsx, "w") as zx:
+                        zx.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+                    ok_iferr, issues_iferr, _ = await pe_gate.run_layer1_audit(sess2, {}, agent2.ledger)
+                    self.assertTrue(ok_iferr, issues_iferr)
+
+                    spill_xlsx = Path(td2) / "spill_err.xlsx"
+                    spill_xml = (
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        '<row r="1"><c r="A1" t="e"><v>#SPILL!</v></c></row>'
+                        "</sheetData></worksheet>"
+                    )
+                    with _zf.ZipFile(spill_xlsx, "w") as zx:
+                        zx.writestr("xl/worksheets/sheet1.xml", spill_xml)
+                    ok_spill, issues_spill, _ = await pe_gate.run_layer1_audit(sess2, {}, agent2.ledger)
+                    self.assertFalse(ok_spill)
+                    self.assertTrue(any("#SPILL!" in i for i in issues_spill))
 
                 # Test MCPHub.find_tools directly via mcp_find
                 agent2.mcp.schemas_by_server["eng_app_v2"] = [{

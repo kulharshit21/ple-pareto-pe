@@ -417,7 +417,7 @@ SANDBOX_PROMPT_NOTE = (
 )
 
 
-_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
+_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
 
 
 def _col_sort_key(ref: str) -> tuple[int, str]:

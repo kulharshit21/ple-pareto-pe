@@ -111,13 +111,17 @@ SYSTEM_PROMPT = (
     "`view_image` (with normalized `crop_box`) directly — avoid writing custom `/tmp/crop.py` loops or zooming "
     "into the same sheet repeatedly; record governing values and hard constraints immediately via `manage_facts`.\n"
     "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
-    "Python via `bash` (never guess arithmetic or convert IP/SI units mentally).\n"
+    "Python via `bash` (never guess arithmetic or convert IP/SI units mentally). Verify 1-based Excel/CSV row "
+    "numbers vs 0-based time/step indices (e.g., row 177 when t=0 starts on row 2 equals t=176), exact threshold "
+    "crossings, and exact checklist item closure/open/held status.\n"
     "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
     "are mapped (within your first ~50–60 turns on long tasks), audit generated spreadsheets (`.xlsx`/`.xlsm`), "
     "documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
-    "5. Only cite verified files, identifiers, and numbers observed on disk; explicitly state when an expected "
-    "record, log, or run ID is absent rather than inventing one, and trace shared vs local causal mechanisms and "
-    "sign/direction effects across dependent load regimes. Do not leave detached `env -i` background processes running."
+    "5. Only cite verified files, identifiers, and numbers observed on disk; explicitly separate output-only "
+    "results files from absent governing validation/QA run records (never claim absent source records exist). "
+    "When multiple paths/regimes diverge (e.g., field-mean vs local hotspot), trace shared bulk/boundary/material "
+    "physics explicitly alongside local features, and state both which prior ratings remain unaffected and which "
+    "downstream phases or regimes are restricted/non-conservative. Do not leave detached `env -i` processes running."
 )
 
 SUMMARY_PROMPT = (
@@ -283,8 +287,8 @@ class HarnessConfig:
             enable_sandbox=_env_flag("PLE_ENABLE_SANDBOX", "1") not in ("0", "false", "off", "no"),
             enable_pe_mode=pe_mode,
             enable_cache=_env_flag("PLE_ENABLE_CACHE", "1") not in ("0", "false", "off", "no"),
-            max_pe_reviews=_env_int("PLE_MAX_PE_REVIEWS", 1, lo=0),
-            max_l1_retries=_env_int("PLE_MAX_L1_RETRIES", 2, lo=0),
+            max_pe_reviews=_env_int("PLE_MAX_PE_REVIEWS", 2, lo=0),
+            max_l1_retries=_env_int("PLE_MAX_L1_RETRIES", 3, lo=0),
             pe_max_turns=_env_int("PLE_PE_MAX_TURNS", DEFAULT_PE_MAX_TURNS, lo=1),
             tool_result_chars=_env_int("PLE_TOOL_RESULT_CHARS", DEFAULT_TOOL_RESULT_CHARS, lo=2000),
             keep_recent_results=_env_int("PLE_KEEP_RECENT_RESULTS", DEFAULT_KEEP_RECENT_RESULTS, lo=2),
@@ -1381,14 +1385,26 @@ class EngineeringAgent:
         task_instruction: str,
         changed_paths: list[str],
         worker_summary: str,
+        *,
+        prior_issues: list[str] | None = None,
     ) -> tuple[bool, list[str]]:
         """Execute bounded, fresh-context, read-only Layer 2 PE Audit."""
         ledger_dump = self.ledger.render_compact(max_chars=3500) if self.ledger else "(none)"
         manifest_excerpt = (self.manifest_text[:3500] + "\n...[truncated]") if len(self.manifest_text) > 3500 else (self.manifest_text or "(none)")
+        prior_block = ""
+        turn_cap = self.cfg.pe_max_turns
+        if prior_issues:
+            turn_cap = min(self.cfg.pe_max_turns, 5)
+            prior_block = (
+                "## Prior PE Audit Defects (Verify EVERY item is fixed cleanly without regression)\n"
+                + "\n".join(f"- {it}" for it in prior_issues[:15])
+                + "\n\n"
+            )
         brief = (
             f"## Original Engineering Task\n{task_instruction}\n\n"
             f"## Workspace Index (Verify key source PDFs/specs were not skipped)\n{manifest_excerpt}\n\n"
             f"## Newly Created / Modified Files\n{json.dumps(changed_paths, indent=2)}\n\n"
+            f"{prior_block}"
             f"{ledger_dump}\n\n"
             f"## Worker Claimed Final Summary\n{worker_summary}\n\n"
             "Spot-check source inputs vs actual deliverables on disk (`read_file` works on directories too), "
@@ -1400,7 +1416,7 @@ class EngineeringAgent:
         ]
         pe_tool_schemas = self.pe_tools()
 
-        for pe_turn in range(self.cfg.pe_max_turns):
+        for pe_turn in range(turn_cap):
             usable = self.usable_time_left()
             if usable is not None and usable <= 30.0:
                 return True, []
@@ -1522,6 +1538,7 @@ class EngineeringAgent:
 
         l1_retries = 0
         pe_reviews_done = 0
+        last_pe_issues: list[str] = []
         backed_up = False
         length_cutoffs = 0
         end_reason = "completed"
@@ -1700,16 +1717,20 @@ class EngineeringAgent:
                             self.session.instruction,
                             changed_paths,
                             last_summary,
+                            prior_issues=last_pe_issues or None,
                         )
                         await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=("PASS" if pe_ok else "FAIL"))
                         if not pe_ok:
+                            last_pe_issues = list(pe_issues)
                             await self.session.log("[gate_l2] " + " | ".join(str(x)[:160] for x in pe_issues[:6]))
                             messages.append({
                                 "role": "user",
                                 "content": (
                                     "Independent PE Audit identified discrepancies to resolve:\n"
                                     + "\n".join(f"- {it}" for it in pe_issues)
-                                    + "\nResolve only the verified issues cleanly without breaking passing outputs."
+                                    + "\nResolve EVERY discrepancy carefully (verify exact values, mechanisms, "
+                                    "and absent-record disclosures in Python) without breaking passing outputs, "
+                                    "using real tool calls."
                                 ),
                             })
                             continue

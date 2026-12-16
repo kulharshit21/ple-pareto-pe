@@ -93,8 +93,50 @@ from xml.etree import ElementTree as ET
 
 t0 = time.monotonic()
 paths = json.loads(sys.argv[1])
-err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!")
+err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
 issues = []
+
+def _xlsx_shared_strings(zf):
+    shared = []
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return shared
+    try:
+        ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        for si in ss_root:
+            if si.tag.rsplit("}", 1)[-1] == "si":
+                shared.append("".join(t.text for t in si.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text))
+    except Exception:
+        pass
+    return shared
+
+def _xlsx_sheet_error_token(xml_bytes, shared):
+    try:
+        root = ET.fromstring(xml_bytes)
+        for cell in root.iter():
+            if not (cell.tag == "c" or cell.tag.endswith("}c")):
+                continue
+            ctype = cell.attrib.get("t", "")
+            for ch in cell:
+                if ch.tag == "f" or ch.tag.endswith("}f"):
+                    continue
+                for node in ch.iter():
+                    if node.tag in ("v", "t") or node.tag.endswith(("}v", "}t")):
+                        val = (node.text or "").strip()
+                        if not val:
+                            continue
+                        if ctype == "s" and val.isdigit():
+                            idx = int(val)
+                            if 0 <= idx < len(shared):
+                                val = shared[idx].strip()
+                        if ctype == "e" or val in err_tokens:
+                            return val
+        return None
+    except Exception:
+        txt = xml_bytes.decode("utf-8", "ignore")
+        for tok in err_tokens:
+            if tok in txt:
+                return tok
+        return None
 
 def _check_one(p, label):
     if time.monotonic() - t0 > 22.0 or not os.path.isfile(p):
@@ -107,13 +149,13 @@ def _check_one(p, label):
     if ext in (".xlsx", ".xlsm"):
         try:
             with zipfile.ZipFile(p, "r") as zf:
+                shared = _xlsx_shared_strings(zf)
                 for m in zf.namelist():
                     if m.startswith("xl/worksheets/sheet") and m.endswith(".xml"):
-                        txt = zf.read(m).decode("utf-8", "ignore")
-                        for tok in err_tokens:
-                            if tok in txt:
-                                issues.append(f"Workbook error token {tok} found in {label} ({m})")
-                                break
+                        tok = _xlsx_sheet_error_token(zf.read(m), shared)
+                        if tok:
+                            issues.append(f"Workbook error token {tok} found in {label} ({m})")
+                            break
         except Exception as exc:
             issues.append(f"Corrupted workbook {label}: {type(exc).__name__}: {exc}")
     elif ext == ".docx":
@@ -221,10 +263,13 @@ PE_SYSTEM_PROMPT = (
     "unrequested `.txt`/`.pdf` twins.\n"
     "- Spot-check authoritative source input documents (key PDFs/CSVs/criteria listed in Workspace Index) against "
     "deliverables on disk inside the authoritative task workdir.\n"
-    "- Look specifically for unverified numbers, fabricated or unverified file/run-ID citations (absent source "
-    "records must be explicitly noted, never invented), off-by-one/rounding errors, sign/unit flips, invalid "
-    "causal or regime-transfer claims, missing deliverable sheets/sections, empty placeholders, stale revisions "
-    "relied upon by mistake, skipped PDFs/criteria, or unaddressed safety/code hard constraints.\n"
+    "- Look specifically for unverified numbers, fabricated or unverified file/run-ID citations (distinguish "
+    "results-output CSVs on disk vs absent governing validation/QA run records and require explicit disclosure), "
+    "off-by-one/row-vs-step index errors (e.g., 1-based row N vs 0-based time t=N-1), sign/unit flips, checklist "
+    "item CLOSED/OPEN/HELD contradictions, incomplete shared vs local causal mechanisms (do not pin field-wide "
+    "lag solely on a local bridge; name specific governing BC/radiative/bulk physics), missing explicit "
+    "prior-rating unaffected vs downstream-phase restriction statements, empty placeholders, stale revisions, "
+    "skipped PDFs/criteria, or unaddressed safety/code hard constraints.\n"
     "- Respond starting with `PASS` on the first line ONLY if all requirements and constraints verify cleanly. "
     "Otherwise start with `FAIL:` followed by a concise numbered list of concrete, actionable discrepancies to fix."
 )
