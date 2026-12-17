@@ -94,6 +94,7 @@ from xml.etree import ElementTree as ET
 t0 = time.monotonic()
 paths = json.loads(sys.argv[1])
 expected_zip_members = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+require_ifc4 = (sys.argv[3] == "1") if len(sys.argv) > 3 else False
 checked_labels = set()
 err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
 issues = []
@@ -198,6 +199,15 @@ def _check_one(p, label):
         is_entry = base_py in ("solution.py", "solve.py", "run.py", "main.py") or (
             b"__main__" in src_bytes and not base_py.startswith("test_")
         )
+        src_text = src_bytes.decode("utf-8", "replace")
+        if (is_entry or "/output/" in p_norm or "/submission/" in p_norm) and re.search(
+            r"\beng_helpers\b|/tmp/_ple_runtime", src_text
+        ):
+            py_ok = False
+            issues.append(
+                f"Deliverable script {label} references sandbox-only 'eng_helpers' or '/tmp/_ple_runtime' — "
+                "graders execute deliverable scripts in an isolated directory without it; inline pure Python / preinstalled package logic instead."
+            )
         if (
             py_ok
             and "!" not in label
@@ -257,6 +267,11 @@ def _check_one(p, label):
             import ifcopenshell  # type: ignore
             import ifcopenshell.validate  # type: ignore
             model = ifcopenshell.open(p)
+            ifc_schema = str(getattr(model, "schema", "") or "").upper()
+            if require_ifc4 and ifc_schema and ifc_schema != "IFC4":
+                issues.append(
+                    f"Wrong IFC schema '{ifc_schema}' in {label} (task requires IFC4 — recreate via ifcopenshell.file(schema='IFC4'))."
+                )
             n_proj = len(model.by_type("IfcProject"))
             n_prod = len(model.by_type("IfcProduct"))
             if n_proj == 0 or n_prod == 0:
@@ -394,6 +409,12 @@ def _check_one(p, label):
             if "ISO-10303-21" not in txt or "FILE_SCHEMA" not in txt:
                 issues.append(f"Invalid IFC header in {label}")
             else:
+                sm = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*['\"]([^'\"]+)['\"]", txt)
+                ifc_schema = (sm.group(1) if sm else "").upper()
+                if require_ifc4 and ifc_schema and ifc_schema != "IFC4":
+                    issues.append(
+                        f"Wrong IFC schema '{ifc_schema}' in {label} (task requires IFC4 — recreate via ifcopenshell.file(schema='IFC4'))."
+                    )
                 n_ents = sum(1 for ln in txt.splitlines() if ln.lstrip().startswith("#") and "=" in ln)
                 if n_ents < 3:
                     issues.append(
@@ -637,6 +658,7 @@ async def run_layer1_audit(
     require_deliverables: bool = True,
     expected_zip_members: list[str] | None = None,
     workdir: str = "",
+    require_ifc4: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
     """Run deterministic L1 audit over newly created/modified files + unresolved hard constraints.
 
@@ -679,7 +701,8 @@ async def run_layer1_audit(
 
     if changed:
         cmd = (
-            f"python3 - {shlex.quote(json.dumps(changed[:80]))} {shlex.quote(json.dumps(expected_zip_members or []))} <<'__PLE_L1_EOF__'\n"
+            f"python3 - {shlex.quote(json.dumps(changed[:80]))} {shlex.quote(json.dumps(expected_zip_members or []))} "
+            f"{shlex.quote('1' if require_ifc4 else '0')} <<'__PLE_L1_EOF__'\n"
             + _L1_CHECK_FILES_SCRIPT
             + "\n__PLE_L1_EOF__\n"
         )

@@ -63,7 +63,7 @@ from tools.vision import (
     strip_all_images,
 )
 
-RETRY_WAITS = (3, 7, 15, 30, 45, 60, 90, 90, 90, 120, 120, 120)
+RETRY_WAITS = (3, 7, 15, 30, 45, 60, 90, 90, 90, 120, 120, 120, 180, 180)
 DEFAULT_TOOL_RESULT_CHARS = 30_000
 DEFAULT_KEEP_RECENT_RESULTS = 12
 DEFAULT_MAX_IMAGES = 3
@@ -226,6 +226,12 @@ def _instruction_expects_files(instruction: str) -> bool:
         r"drawing|sheet|table|plan|model|calculations)\b",
         low,
     ))
+
+
+def _instruction_requires_ifc4(instruction: str) -> bool:
+    """Return True if task prompt asks for IFC4 (and not IFC4X3)."""
+    txt = instruction or ""
+    return bool(re.search(r"\bifc4\b", txt, re.I) and not re.search(r"\bifc4x3\b", txt, re.I))
 
 
 def _extract_expected_zip_members(instruction: str) -> list[str]:
@@ -1758,7 +1764,7 @@ class EngineeringAgent:
                     end_reason = "max_turns"
                     break
 
-                turn_warn_at = max(1, int(self.cfg.max_worker_turns * 0.85))
+                turn_warn_at = max(1, int(self.cfg.max_worker_turns * 0.75))
                 if not self.turn_wrapup_warned and self.cfg.max_worker_turns >= 3 and self.turns >= turn_warn_at:
                     self.turn_wrapup_warned = True
                     rem_turns = max(1, self.cfg.max_worker_turns - self.turns)
@@ -1766,8 +1772,9 @@ class EngineeringAgent:
                         "role": "user",
                         "content": (
                             f"[TURN BUDGET WARNING] Turn {self.turns}/{self.cfg.max_worker_turns} reached "
-                            f"({rem_turns} turn(s) remaining). Stop exploratory reads, finalize and verify "
-                            "all deliverable files on disk immediately, and conclude cleanly."
+                            f"({rem_turns} turn(s) remaining). Stop broad exploration immediately: pivot to "
+                            "writing/saving EVERY required deliverable file on disk in the exact requested format, "
+                            "verify all outputs, and finish cleanly so Layer 1 + PE audit can run."
                         ),
                     })
 
@@ -1944,6 +1951,7 @@ class EngineeringAgent:
                     require_deliverables=_instruction_expects_files(self.session.instruction),
                     expected_zip_members=_extract_expected_zip_members(self.session.instruction),
                     workdir=wd,
+                    require_ifc4=_instruction_requires_ifc4(self.session.instruction),
                 )
                 out_scripts = [
                     p for p in changed_paths

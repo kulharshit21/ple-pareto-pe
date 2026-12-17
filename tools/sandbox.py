@@ -701,13 +701,14 @@ def voltage_drop_pct(
 
 SANDBOX_PROMPT_NOTE = (
     "\nEngineering Sandbox Helpers (`eng_helpers.py` staged at `/tmp/_ple_runtime/eng_helpers.py`):\n"
-    "- Never do mental unit conversions, skip workbook validation, or manually open 50+ PDFs one by one. Inside `bash`, run:\n"
+    "- Never do mental unit conversions, skip workbook validation, or manually open 50+ PDFs one by one. Inside ad-hoc `bash`, run:\n"
     "  `python3 -c \"import sys; sys.path.insert(0, '/tmp/_ple_runtime'); import eng_helpers as eh; ...\"`\n"
+    "- CRITICAL: NEVER `import eng_helpers` or reference `/tmp/_ple_runtime` inside deliverable `.py` scripts (e.g. `solution.py`) — graders run deliverables in an isolated temp directory without `/tmp/_ple_runtime`; deliverable scripts MUST be 100% self-contained.\n"
     "- Available helpers: `eh.grep_workspace(regex, '.')` (searches ALL PDFs, `.docx`, `.xlsx`, `.eml`, `.md`, `.csv` in <2s for clause numbers, conditions, items, dates), "
     "`eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
     "`eh.npv(rate, cfs)`, `eh.crf(rate, yrs)`, `eh.voltage_drop_pct(I, L_m, R_km, V, phase=3, X_km=..., pf=...)`, "
     "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)`, and `eh.audit_ifc_topology(path)` "
-    "(for BIM/IFC4 tasks, always run `audit_ifc_topology` to verify EXPRESS rules, zero rack/cross-trade clashes, connected MEP components, and equipment connectivity!)."
+    "(for BIM/IFC4 tasks, pass `schema='IFC4'` to `ifcopenshell.file(...)` and run `audit_ifc_topology` to verify EXPRESS rules, zero rack/cross-trade clashes, connected MEP components, and equipment connectivity!)."
 )
 
 

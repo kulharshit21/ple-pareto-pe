@@ -683,11 +683,31 @@ class TestToolsAndGates(unittest.TestCase):
 
                     sol_ignore.write_text(
                         "import sys\n"
+                        "import eng_helpers as eh\n"
+                        "out = sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'\n",
+                        encoding="utf-8",
+                    )
+                    ok_eh, issues_eh, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger)
+                    self.assertFalse(ok_eh)
+                    self.assertTrue(any("eng_helpers" in it for it in issues_eh))
+
+                    sol_ignore.write_text(
+                        "import sys\n"
+                        "out = sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'\n"
+                        "open(out, 'w').write(\"ISO-10303-21;\\nHEADER;\\nFILE_SCHEMA(('IFC4X3'));\\nENDSEC;\\nDATA;\\n#1=IFCPROJECT();\\n#2=IFCWALL();\\n#3=IFCSLAB();\\nENDSEC;\\nEND-ISO-10303-21;\\n\")\n",
+                        encoding="utf-8",
+                    )
+                    ok_x3, issues_x3, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger, require_ifc4=True)
+                    self.assertFalse(ok_x3)
+                    self.assertTrue(any("Wrong IFC schema 'IFC4X3'" in it for it in issues_x3))
+
+                    sol_ignore.write_text(
+                        "import sys\n"
                         "out = sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'\n"
                         "open(out, 'w').write('ISO-10303-21;\\nHEADER;\\nFILE_SCHEMA((\"IFC4\"));\\nENDSEC;\\nDATA;\\nENDSEC;\\nEND-ISO-10303-21;\\n')\n",
                         encoding="utf-8",
                     )
-                    ok_stub, issues_stub, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger)
+                    ok_stub, issues_stub, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger, require_ifc4=True)
                     self.assertFalse(ok_stub)
                     self.assertIn("Empty IFC model", "\n".join(issues_stub))
 
@@ -764,7 +784,7 @@ class TestToolsAndGates(unittest.TestCase):
                     )
                     self.assertFalse(ok_empty)
                     self.assertTrue(any("/filesystem/dc_structural__shoring__blind/output/" in it for it in issues_empty))
-                    self.assertEqual(len(harness.RETRY_WAITS), 12)
+                    self.assertEqual(len(harness.RETRY_WAITS), 14)
 
                     # Corrupted USD currency stripping (,234,567.89 from unescaped bash $1) vs clean $1,234,567.89
                     usd_dir = empty_sess.tmp_dir / "output"
