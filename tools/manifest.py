@@ -179,7 +179,7 @@ for root in roots:
             rec = {"path": full, "size": size, "ext": ext}
             if flags:
                 rec["flags"] = flags
-            if (ext in eng_exts or flags) and inspected_count < 250 and (time.monotonic() - t0) < (max_seconds * 0.8):
+            if (ext in eng_exts or flags) and inspected_count < 350 and (time.monotonic() - t0) < (max_seconds * 0.8):
                 meta = inspect_file(full, size, ext)
                 if meta:
                     rec["meta"] = meta

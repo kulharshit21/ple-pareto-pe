@@ -329,6 +329,51 @@ def audit_docx(path: str) -> dict:
         return {"ok": False, "path": path, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _collect_ifc_boxes(model, types, max_sec: float = 8.0, limit: int = 600):
+    """Extract deduplicated world-coordinate AABB triples for requested IFC types."""
+    import time as _time
+    import ifcopenshell.geom as _ig  # type: ignore
+
+    g_set = _ig.settings()
+    try:
+        g_set.set("use-world-coords", True)
+    except Exception:
+        g_set.set(g_set.USE_WORLD_COORDS, True)
+    t0 = _time.monotonic()
+    boxes = []
+    seen = set()
+    for tp in types:
+        for el in model.by_type(tp):
+            eid = el.id()
+            if eid in seen:
+                continue
+            seen.add(eid)
+            if _time.monotonic() - t0 > max_sec or len(boxes) >= limit:
+                return boxes
+            try:
+                sh = _ig.create_shape(g_set, el)
+                vs = sh.geometry.verts
+                if not vs or len(vs) < 3:
+                    continue
+                vx, vy, vz = vs[0::3], vs[1::3], vs[2::3]
+                nm = getattr(el, "Name", None) or el.is_a()
+                boxes.append((eid, nm, el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
+            except Exception:
+                pass
+    return boxes
+
+
+def _aabbs_overlap(b1: tuple, b2: tuple, tol: float = 0.01) -> bool:
+    return (
+        b1[0] + tol < b2[1]
+        and b2[0] + tol < b1[1]
+        and b1[2] + tol < b2[3]
+        and b2[2] + tol < b1[3]
+        and b1[4] + tol < b2[5]
+        and b2[4] + tol < b1[5]
+    )
+
+
 def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
     """Audit IFC schema, key entities, and full EXPRESS validation when ifcopenshell is installed."""
     if not os.path.isfile(path):
@@ -384,53 +429,50 @@ def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
                 if not xs:
                     return None
                 return [round(min(xs), 3), round(max(xs), 3), round(min(ys), 3), round(max(ys), 3), round(min(zs), 3), round(max(zs), 3)]
-            s_types = ("IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcFurniture", "IfcElectricDistributionBoard", "IfcUnitaryEquipment", "IfcFireSuppressionTerminal")
-            m_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment", "IfcFlowFitting")
-            out["structure_origin_bbox_m"] = _pts_bounds(s_types)
-            out["mep_origin_bbox_m"] = _pts_bounds(m_types)
+            s_strict = (
+                "IfcColumn", "IfcBeam", "IfcFurniture", "IfcFurnishingElement",
+                "IfcBuildingElementProxy", "IfcElectricDistributionBoard",
+                "IfcUnitaryEquipment", "IfcEnergyConversionDevice",
+                "IfcFlowMovingDevice", "IfcFlowStorageDevice",
+            )
+            m_segs = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment")
+            out["structure_origin_bbox_m"] = _pts_bounds(s_strict + ("IfcSlab", "IfcWall"))
+            out["mep_origin_bbox_m"] = _pts_bounds(m_segs)
             try:
-                import time as _time
-                import ifcopenshell.geom as _ig  # type: ignore
-                g_set = _ig.settings()
-                try:
-                    g_set.set("use-world-coords", True)
-                except Exception:
-                    g_set.set(g_set.USE_WORLD_COORDS, True)
-                t_g = _time.monotonic()
-                def _aabbs(types):
-                    boxes = []
-                    for tp in types:
-                        for el in model.by_type(tp):
-                            if _time.monotonic() - t_g > 8.0 or len(boxes) >= 350:
-                                return boxes
-                            try:
-                                sh = _ig.create_shape(g_set, el)
-                                vs = sh.geometry.verts
-                                if not vs or len(vs) < 3:
-                                    continue
-                                vx, vy, vz = vs[0::3], vs[1::3], vs[2::3]
-                                boxes.append((getattr(el, "Name", None) or el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
-                            except Exception:
-                                pass
-                    return boxes
-                sb, mb = _aabbs(s_types), _aabbs(m_types)
-                tol = 0.005
+                sb = _collect_ifc_boxes(model, s_strict)
+                mb = _collect_ifc_boxes(model, m_segs)
                 clashes = []
-                for mn, (ax0, ax1, ay0, ay1, az0, az1) in mb:
-                    for sn, (bx0, bx1, by0, by1, bz0, bz1) in sb:
-                        if (ax0 + tol < bx1 and bx0 + tol < ax1 and ay0 + tol < by1 and by0 + tol < ay1 and az0 + tol < bz1 and bz0 + tol < az1):
+                for _eid, mn, _mt, abox in mb:
+                    for _seid, sn, _st, bbox in sb:
+                        if _aabbs_overlap(abox, bbox, 0.01):
                             clashes.append(f"{mn} x {sn}")
-                            if len(clashes) >= 8:
+                            if len(clashes) >= 12:
                                 break
-                    if len(clashes) >= 8:
+                    if len(clashes) >= 12:
+                        break
+                cross = []
+                for i in range(len(mb)):
+                    _id1, n1, t1, b1 = mb[i]
+                    tag1 = re.split(r"[-_0-9:\s]+", n1.lower())[0]
+                    for j in range(i + 1, len(mb)):
+                        _id2, n2, t2, b2 = mb[j]
+                        tag2 = re.split(r"[-_0-9:\s]+", n2.lower())[0]
+                        if t1 == t2 and (not tag1 or not tag2 or len(tag1) <= 2 or len(tag2) <= 2 or tag1 == tag2):
+                            continue
+                        if _aabbs_overlap(b1, b2, 0.01):
+                            cross.append(f"{n1} x {n2}")
+                            if len(cross) >= 12:
+                                break
+                    if len(cross) >= 12:
                         break
                 if mb:
                     out["mep_world_bbox_m"] = [
-                        round(min(b[1][0] for b in mb), 3), round(max(b[1][1] for b in mb), 3),
-                        round(min(b[1][2] for b in mb), 3), round(max(b[1][3] for b in mb), 3),
-                        round(min(b[1][4] for b in mb), 3), round(max(b[1][5] for b in mb), 3),
+                        round(min(b[3][0] for b in mb), 3), round(max(b[3][1] for b in mb), 3),
+                        round(min(b[3][2] for b in mb), 3), round(max(b[3][3] for b in mb), 3),
+                        round(min(b[3][4] for b in mb), 3), round(max(b[3][5] for b in mb), 3),
                     ]
                 out["aabb_sample_clashes"] = clashes
+                out["cross_trade_clashes"] = cross
             except Exception:
                 pass
         except Exception:
@@ -442,6 +484,178 @@ def audit_ifc_summary(path: str, max_bytes: int = 4 * 1024 * 1024) -> dict:
         out["express_valid"] = False
         out["express_error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+def audit_ifc_topology(path: str, connect_tol_m: float = 0.5) -> dict:
+    """Audit IFC4 EXPRESS validity, hard clashes, connected MEP components, and unreached equipment."""
+    base = audit_ifc_summary(path)
+    if not base.get("express_valid"):
+        return base
+    try:
+        import ifcopenshell  # type: ignore
+        model = ifcopenshell.open(path)
+        net_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment", "IfcFlowFitting", "IfcFlowTerminal")
+        eq_types = ("IfcUnitaryEquipment", "IfcElectricDistributionBoard", "IfcBuildingElementProxy", "IfcFurnishingElement", "IfcEnergyConversionDevice", "IfcFlowMovingDevice", "IfcFlowStorageDevice")
+        nodes = _collect_ifc_boxes(model, net_types, max_sec=10.0, limit=900)
+        equip = _collect_ifc_boxes(model, eq_types, max_sec=8.0, limit=500)
+        n = len(nodes)
+        adj = [[] for _ in range(n)]
+        pad = float(max(0.01, connect_tol_m))
+        for i in range(n):
+            b1 = nodes[i][3]
+            for j in range(i + 1, n):
+                b2 = nodes[j][3]
+                if (
+                    b1[0] - pad <= b2[1] and b2[0] - pad <= b1[1]
+                    and b1[2] - pad <= b2[3] and b2[2] - pad <= b1[3]
+                    and b1[4] - pad <= b2[5] and b2[4] - pad <= b1[5]
+                ):
+                    adj[i].append(j)
+                    adj[j].append(i)
+        seen = [False] * n
+        comps = []
+        for i in range(n):
+            if seen[i]:
+                continue
+            q = [i]
+            seen[i] = True
+            cur = []
+            while q:
+                u = q.pop()
+                cur.append(u)
+                for v in adj[u]:
+                    if not seen[v]:
+                        seen[v] = True
+                        q.append(v)
+            comps.append(cur)
+        comps.sort(key=len, reverse=True)
+        isolated = []
+        for c in comps[1:8]:
+            rep = nodes[c[0]]
+            bx = rep[3]
+            center = [round((bx[0] + bx[1]) / 2, 2), round((bx[2] + bx[3]) / 2, 2), round((bx[4] + bx[5]) / 2, 2)]
+            isolated.append({"size": len(c), "sample_name": rep[1], "center_m": center})
+        unreached = []
+        for _eid, enm, etp, eb in equip:
+            hit = False
+            for _nid, _nnm, _ntp, nb in nodes:
+                if (
+                    nb[0] - pad <= eb[1] and eb[0] - pad <= nb[1]
+                    and nb[2] - pad <= eb[3] and eb[2] - pad <= nb[3]
+                    and nb[4] - pad <= eb[5] and eb[4] - pad <= nb[5]
+                ):
+                    hit = True
+                    break
+            if not hit:
+                center = [round((eb[0] + eb[1]) / 2, 2), round((eb[2] + eb[3]) / 2, 2), round((eb[4] + eb[5]) / 2, 2)]
+                unreached.append({"name": enm, "type": etp, "center_m": center})
+        base["mep_node_count"] = n
+        base["connected_component_count"] = len(comps)
+        base["component_sizes"] = [len(c) for c in comps[:12]]
+        base["isolated_components_sample"] = isolated
+        base["equipment_checked"] = len(equip)
+        base["unreached_equipment_count"] = len(unreached)
+        base["unreached_equipment_sample"] = unreached[:12]
+    except Exception as exc:
+        base["topology_error"] = f"{type(exc).__name__}: {exc}"
+    return base
+
+
+def _iter_docx_text(path: str) -> str:
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            return ""
+        root = ET.fromstring(zf.read("word/document.xml"))
+        return "\n".join(t.text for t in root.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text)
+
+
+def _iter_xlsx_text(path: str) -> str:
+    parts = []
+    with zipfile.ZipFile(path, "r") as zf:
+        for nm in sorted(zf.namelist()):
+            if nm == "xl/sharedStrings.xml" or (nm.startswith("xl/worksheets/sheet") and nm.endswith(".xml")):
+                root = ET.fromstring(zf.read(nm))
+                vals = [t.text for t in root.iter() if t.text and t.text.strip()]
+                if vals:
+                    parts.append(f"[{os.path.basename(nm)}] " + " | ".join(vals[:800]))
+    return "\n".join(parts)
+
+
+def grep_workspace(pattern: str, root: str = ".", max_hits: int = 30, timeout_sec: float = 12.0) -> dict:
+    """Fast regex search across PDFs, DOCX, XLSX, CSV, MD, TXT, EML, JSON, IFC, DXF under root."""
+    import time as _time
+
+    rx = re.compile(pattern, flags=re.I)
+    t0 = _time.monotonic()
+    skip = {".git", "__pycache__", "node_modules", ".venv", "venv", "_ple_runtime", "_ple_backup"}
+    hits = []
+    scanned = 0
+    pdftotext_bin = shutil.which("pdftotext")
+    max_sz = 20 * 1024 * 1024
+    exts = {".pdf", ".docx", ".xlsx", ".xlsm", ".csv", ".md", ".txt", ".eml", ".json", ".ifc", ".dxf"}
+
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in skip and not d.startswith("."))
+        if _time.monotonic() - t0 > timeout_sec or len(hits) >= max_hits:
+            break
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in exts:
+                continue
+            fp = os.path.join(dp, fn)
+            try:
+                if os.path.getsize(fp) > max_sz:
+                    continue
+            except OSError:
+                continue
+            scanned += 1
+            text = ""
+            try:
+                if ext == ".pdf":
+                    if pdftotext_bin:
+                        proc = subprocess.run([pdftotext_bin, "-q", fp, "-"], capture_output=True, text=True, timeout=6)
+                        if proc.returncode == 0:
+                            text = proc.stdout
+                    if not text:
+                        try:
+                            import pypdf  # type: ignore
+                            reader = pypdf.PdfReader(fp)
+                            text = "\f".join((pg.extract_text() or "") for pg in reader.pages[:80])
+                        except Exception:
+                            pass
+                elif ext == ".docx":
+                    text = _iter_docx_text(fp)
+                elif ext in (".xlsx", ".xlsm"):
+                    text = _iter_xlsx_text(fp)
+                else:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        text = f.read(1024 * 1024)
+            except Exception:
+                continue
+            if not text:
+                continue
+            if ext == ".pdf" and "\f" in text:
+                for pno, page_txt in enumerate(text.split("\f"), start=1):
+                    for m in rx.finditer(page_txt):
+                        s0 = max(0, m.start() - 70)
+                        s1 = min(len(page_txt), m.end() + 110)
+                        snip = re.sub(r"\s+", " ", page_txt[s0:s1]).strip()
+                        hits.append({"file": fp, "loc": f"page {pno}", "snippet": snip[:200]})
+                        if len(hits) >= max_hits:
+                            break
+                    if len(hits) >= max_hits:
+                        break
+            else:
+                for lno, ln in enumerate(text.splitlines(), start=1):
+                    if rx.search(ln):
+                        hits.append({"file": fp, "loc": f"line {lno}", "snippet": re.sub(r"\s+", " ", ln).strip()[:200]})
+                        if len(hits) >= max_hits:
+                            break
+            if _time.monotonic() - t0 > timeout_sec or len(hits) >= max_hits:
+                break
+    return {"ok": True, "pattern": pattern, "files_scanned": scanned, "hits": hits}
 
 
 def npv(rate: float, cashflows: list[float], t0_included: bool = True) -> float:
@@ -487,12 +701,13 @@ def voltage_drop_pct(
 
 SANDBOX_PROMPT_NOTE = (
     "\nEngineering Sandbox Helpers (`eng_helpers.py` staged at `/tmp/_ple_runtime/eng_helpers.py`):\n"
-    "- Never do mental unit conversions or skip workbook validation. Inside `bash`, run:\n"
+    "- Never do mental unit conversions, skip workbook validation, or manually open 50+ PDFs one by one. Inside `bash`, run:\n"
     "  `python3 -c \"import sys; sys.path.insert(0, '/tmp/_ple_runtime'); import eng_helpers as eh; ...\"`\n"
-    "- Available helpers: `eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
+    "- Available helpers: `eh.grep_workspace(regex, '.')` (searches ALL PDFs, `.docx`, `.xlsx`, `.eml`, `.md`, `.csv` in <2s for clause numbers, conditions, items, dates), "
+    "`eh.to_si(val, unit)`, `eh.convert(val, src_unit, dst_unit)`, "
     "`eh.npv(rate, cfs)`, `eh.crf(rate, yrs)`, `eh.voltage_drop_pct(I, L_m, R_km, V, phase=3, X_km=..., pf=...)`, "
-    "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)` (for BIM/IFC4 tasks, "
-    "always call `audit_ifc_summary` to check EXPRESS rules, unit_scale_to_m, storey elevations, 3D XYZ bounds, and clashes)."
+    "`eh.audit_xlsx(path, recalc=True)`, `eh.audit_docx(path)`, `eh.audit_ifc_summary(path)`, and `eh.audit_ifc_topology(path)` "
+    "(for BIM/IFC4 tasks, always run `audit_ifc_topology` to verify EXPRESS rules, zero rack/cross-trade clashes, connected MEP components, and equipment connectivity!)."
 )
 
 

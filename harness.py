@@ -107,8 +107,10 @@ SYSTEM_PROMPT = (
     "(Structural, Civil, Electrical, Mechanical).\n"
     "Workflow discipline:\n"
     "1. Inspect the workspace index and verify authoritative revisions/addenda before relying on drawings. "
-    "Read ALL relevant source categories shown in the index (procedures, criteria, correspondence/emails, schedules, "
-    "CAD/IFC, and PDFs via `view_pdf`/`pdftotext`) before finalizing — never stop after reading only a narrow subset. "
+    "On large multi-PDF folders, use `eh.grep_workspace(...)` to search ALL PDFs, emails, Word docs, and Excel tabs "
+    "quickly for clauses, condition numbers, approvals, or item IDs — never stop after opening only a narrow subset. "
+    "When `[MCP WORKSPACE APPS]` are attached, inspect emails, tickets/work-packages, wiki pages, and Nextcloud/OwnCloud "
+    "files first AND persist any requested uploads, comments, ticket updates, or email replies directly via MCP tools. "
     "Always write deliverables inside the authoritative task `workdir` (or the exact path stated in the prompt), "
     "never a parent folder above `workdir`.\n"
     "2. Read specs, schedules, emails, and drawings systematically. On PDF sheets or drawings, use your available "
@@ -120,9 +122,12 @@ SYSTEM_PROMPT = (
     "numbers vs 0-based time/step indices (e.g., row 177 when t=0 starts on row 2 equals t=176), exact threshold "
     "crossings, and exact checklist item closure/open/held status.\n"
     "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
-    "are mapped (within your first ~50–60 turns on long tasks), audit generated spreadsheets (`.xlsx`/`.xlsm`), "
-    "documents (`.docx`), or CAD/BIM outputs (`.ifc`: check zero hard clashes against racks/structure/other trades AND "
-    "continuous spatial connectivity from every source/service entry to every consumer) (zero `#REF!`/`#DIV/0!`), then refine.\n"
+    "are mapped (within your first ~50–60 turns on long tasks) via `write_file` scripts (never unquoted `bash` "
+    "double-quoted strings where `$1`/`$5` currency amounts get stripped!). On sizing/routing/cost design tasks, "
+    "first satisfy 100% of hard constraints (`G=1`), then sweep/optimize the engineering objective (cost, weight, "
+    "length, life-cycle NPV) in Python instead of stopping at an oversized default. Audit generated spreadsheets "
+    "(`.xlsx`/`.xlsm`), documents (`.docx`), or CAD/BIM outputs (`.ifc`: check `eh.audit_ifc_topology()` for "
+    "EXPRESS validity, zero hard clashes, AND full physical connectivity) (zero `#REF!`/`#DIV/0!`), then refine.\n"
     "5. Only cite verified files, identifiers, and numbers observed on disk; explicitly separate output-only "
     "results files from absent governing validation/QA run records (never claim absent source records exist). "
     "When multiple paths/regimes diverge (e.g., field-mean vs local hotspot), trace shared bulk/boundary/material "
@@ -849,6 +854,23 @@ class MCPHub:
                 out.append(it["schema"])
         return out
 
+    def prompt_summary(self, max_chars: int = 1800) -> str:
+        """Render concise overview of connected MCP apps & tools for worker/PE awareness."""
+        if not self.schemas_by_server:
+            return ""
+        lines = [f"[MCP WORKSPACE APPS] {len(self.clients)} server(s) connected (`mode={'direct' if self.direct_mode else 'mcp_find/mcp_call'}`):"]
+        for sname in sorted(self.schemas_by_server):
+            items = self.schemas_by_server[sname]
+            tnames = sorted(it["name"] for it in items)
+            reads = [t for t in tnames if re.match(r"^(?:get|list|read|search|find|query|inspect|fetch|show|view)[_-]", t, re.I)]
+            writes = [t for t in tnames if t not in reads]
+            r_str = ", ".join(reads[:10]) + (f" (+{len(reads)-10})" if len(reads) > 10 else "")
+            w_str = ", ".join(writes[:10]) + (f" (+{len(writes)-10})" if len(writes) > 10 else "")
+            lines.append(f"  - server={sname} ({len(tnames)} tools) | read=[{r_str or 'none'}] | action/write=[{w_str or 'none'}]")
+        lines.append("  Action rule: inspect relevant emails/tickets/files/wiki first; if prompt updates app state/comments/uploads/tickets, execute write tools too.")
+        txt = "\n".join(lines)
+        return txt if len(txt) <= max_chars else (txt[: max_chars - 16] + "\n  ...[truncated]")
+
     def find_tools(self, query: str, server: str | None = None) -> str:
         """Search loaded MCP tool schemas by case-insensitive keyword or server."""
         q = (query or "").strip().lower()
@@ -1546,9 +1568,12 @@ class EngineeringAgent:
                 + "\n".join(f"- {it}" for it in prior_issues[:15])
                 + "\n\n"
             )
+        mcp_note = self.mcp.prompt_summary(900)
+        mcp_block = f"## Connected MCP Apps (Verify requested live app updates via read-only tools)\n{mcp_note}\n\n" if mcp_note else ""
         brief = (
             f"## Original Engineering Task\n{task_instruction}\n\n"
             f"## Workspace Index (Verify key source PDFs/specs were not skipped)\n{manifest_excerpt}\n\n"
+            f"{mcp_block}"
             f"## Newly Created / Modified Files\n{json.dumps(changed_paths, indent=2)}\n\n"
             f"{prior_block}"
             f"{ledger_dump}\n\n"
@@ -1704,6 +1729,9 @@ class EngineeringAgent:
             )
         if manifest_text:
             user_text = f"{user_text}\n\n{manifest_text}"
+        mcp_intro = self.mcp.prompt_summary(1800)
+        if mcp_intro:
+            user_text = f"{user_text}\n\n{mcp_intro}"
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_text},

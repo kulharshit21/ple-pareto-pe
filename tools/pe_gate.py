@@ -88,7 +88,7 @@ print(json.dumps({"diff_mode": False, "snap": snap}, separators=(",", ":")))
 """
 
 _L1_CHECK_FILES_SCRIPT = r"""
-import json, os, shutil, sys, tempfile, time, zipfile
+import json, os, re, shutil, sys, tempfile, time, zipfile
 from xml.etree import ElementTree as ET
 
 t0 = time.monotonic()
@@ -173,6 +173,14 @@ def _check_one(p, label):
                     texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
                     if not texts:
                         issues.append(f"Empty DOCX document body: {label}")
+                    else:
+                        joined_doc = " ".join(texts)
+                        m_usd = re.search(r"(?:^|[\s:(]),[0-9]{3},[0-9]{3}(?:\.[0-9]{2})?\b", joined_doc)
+                        if m_usd:
+                            issues.append(
+                                f"Corrupted currency/number formatting '{m_usd.group(0).strip()}' in {label} "
+                                "(likely bash `$1`/`$5` variable stripping — write scripts via write_file or single-quoted heredoc and regenerate)"
+                            )
         except Exception as exc:
             issues.append(f"Corrupted DOCX {label} (plain text was written instead of OpenXML ZIP — delete and regenerate via bash + python-docx, never write_file): {type(exc).__name__}: {exc}")
     elif ext == ".py":
@@ -404,14 +412,22 @@ def _check_one(p, label):
             pass
         except Exception as exc:
             issues.append(f"Corrupted DXF {label}: {type(exc).__name__}: {exc}")
-    elif ext in (".csv", ".md") and "!" in label:
+    elif ext in (".csv", ".md"):
         with open(p, "rb") as f:
             txt_raw = f.read(1024 * 1024).decode("utf-8", "replace")
         lines_ne = [ln for ln in txt_raw.splitlines() if ln.strip()]
-        if ext == ".csv" and len(lines_ne) < 2:
+        in_bundle = ("!" in label) or ("/output/" in p.replace("\\", "/")) or ("/submission/" in p.replace("\\", "/"))
+        if ext == ".csv" and in_bundle and len(lines_ne) < 2:
             issues.append(f"CSV deliverable {label} has no data rows (found {len(lines_ne)} non-empty line(s))")
-        elif ext == ".md" and len(txt_raw.strip()) < 20:
+        elif ext == ".md" and in_bundle and len(txt_raw.strip()) < 20:
             issues.append(f"Markdown deliverable {label} appears too short/empty ({len(txt_raw.strip())} chars)")
+        if ext == ".md":
+            m_usd = re.search(r"(?:^|[\s:(]),[0-9]{3},[0-9]{3}(?:\.[0-9]{2})?\b", txt_raw)
+            if m_usd:
+                issues.append(
+                    f"Corrupted currency/number formatting '{m_usd.group(0).strip()}' in {label} "
+                    "(check unescaped `$1`/`$5` variable expansion)"
+                )
     elif ext == ".zip":
         tmp_z = None
         try:
@@ -499,6 +515,11 @@ PE_SYSTEM_PROMPT = (
     "- Spot-check authoritative source input documents (approval letters, permit conditions, correspondence/emails, "
     "addenda, key PDFs, schedules, and criteria across ALL folders in Workspace Index) against deliverables on disk "
     "inside the authoritative task workdir.\n"
+    "- When `[MCP WORKSPACE APPS]` are connected, spot-check live application state with read-only MCP tools "
+    "(Nextcloud/OwnCloud uploaded files & comments, OpenProject/Plane work packages, Wiki pages, email drafts/replies) "
+    "to confirm requested live app actions were saved, not left only on local disk.\n"
+    "- On sizing/routing/cost optimization tasks, verify ALL hard constraints pass (`G=1`) AND confirm cost/weight/"
+    "cable-gauge/routing length was optimized quantitatively rather than left at an oversized naive baseline.\n"
     "- For BIM/IFC routing deliverables (`*.ifc`), verify both 3D clearance/zero hard clashes (racks, equipment, "
     "structure, and cross-trade MEP) AND continuous physical connectivity from source/service entry to every served consumer.\n"
     "- Look specifically for unverified numbers, omitted governing condition numbers/approving agencies/filing deadlines, "

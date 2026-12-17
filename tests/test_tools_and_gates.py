@@ -262,6 +262,19 @@ class TestToolsAndGates(unittest.TestCase):
             ifc_res = mod.audit_ifc_summary(str(ifc_path))
             self.assertEqual(ifc_res["schema"], "IFC4")
             self.assertIn("ok", ifc_res)
+            topo_res = mod.audit_ifc_topology(str(ifc_path))
+            self.assertIn("ok", topo_res)
+
+            ws_sub = Path(td) / "search_tree" / "letters"
+            ws_sub.mkdir(parents=True, exist_ok=True)
+            (ws_sub / "approval.md").write_text("Approval letter TM-22-500041 Condition 14 governs common areas.\n", encoding="utf-8")
+            import zipfile as _zfw
+            docx_f = ws_sub / "memo.docx"
+            with _zfw.ZipFile(docx_f, "w") as zf:
+                zf.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Item 2.36 equals 10 EA</w:t></w:r></w:p></w:body></w:document>')
+            gres = mod.grep_workspace(r"Condition 14|Item 2\.36", root=str(Path(td) / "search_tree"))
+            self.assertTrue(gres["ok"])
+            self.assertGreaterEqual(len(gres["hits"]), 2)
 
     def test_pe_gate_verdicts_readonly_and_mcp_budget(self) -> None:
         self.assertEqual(pe_gate.parse_pe_verdict("PASS\nEverything checks out."), (True, []))
@@ -752,6 +765,32 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertFalse(ok_empty)
                     self.assertTrue(any("/filesystem/dc_structural__shoring__blind/output/" in it for it in issues_empty))
                     self.assertEqual(len(harness.RETRY_WAITS), 12)
+
+                    # Corrupted USD currency stripping (,234,567.89 from unescaped bash $1) vs clean $1,234,567.89
+                    usd_dir = empty_sess.tmp_dir / "output"
+                    usd_dir.mkdir(parents=True, exist_ok=True)
+                    bad_md = usd_dir / "memo.md"
+                    bad_md.write_text("Corrected subtotal: ,234,567.89 USD with enough prose chars to inspect.\n", encoding="utf-8")
+                    ok_usd, issues_usd, _ = await pe_gate.run_layer1_audit(empty_sess, {}, None, workdir=str(empty_sess.tmp_dir))
+                    self.assertFalse(ok_usd)
+                    self.assertTrue(any("Corrupted currency" in it for it in issues_usd))
+                    bad_md.write_text("Corrected subtotal: $1,234,567.89 USD with clean formatting verified.\n", encoding="utf-8")
+                    ok_usd2, issues_usd2, _ = await pe_gate.run_layer1_audit(empty_sess, {}, None, workdir=str(empty_sess.tmp_dir))
+                    self.assertTrue(ok_usd2, msg=f"unexpected issues: {issues_usd2}")
+
+                    # MCPHub.prompt_summary separates read vs action/write tools cleanly
+                    hub = harness.MCPHub(empty_sess)
+                    hub.clients = {"apps": object()}  # type: ignore[assignment]
+                    hub.schemas_by_server = {
+                        "apps": [
+                            {"name": "openproject_list_work_packages", "description": "", "schema": {"function": {"name": "mcp_apps__openproject_list_work_packages", "parameters": {}}}},
+                            {"name": "nextcloud_upload_file", "description": "", "schema": {"function": {"name": "mcp_apps__nextcloud_upload_file", "parameters": {}}}},
+                        ]
+                    }
+                    psum = hub.prompt_summary()
+                    self.assertIn("[MCP WORKSPACE APPS]", psum)
+                    self.assertIn("openproject_list_work_packages", psum)
+                    self.assertIn("nextcloud_upload_file", psum)
 
         asyncio.run(_run())
 
