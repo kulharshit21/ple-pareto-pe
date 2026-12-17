@@ -126,6 +126,73 @@ class TestLLMAndCompaction(unittest.TestCase):
         self.assertEqual(msg["thinking_blocks"][0]["signature"], "sig_c")
         self.assertEqual(rep.cache_read_tokens, 30)
 
+        # Gemini-3 / Gemini-4 SSE parallel tool_calls: index=None with distinct call IDs and tc[0] thought_signature
+        acc_g = harness._DeltaAccumulator()
+        g_ch0 = types.SimpleNamespace(
+            usage=None,
+            choices=[types.SimpleNamespace(
+                finish_reason=None,
+                delta=types.SimpleNamespace(
+                    content=None,
+                    reasoning_content="",
+                    model_extra={},
+                    tool_calls=[types.SimpleNamespace(
+                        index=None,
+                        id="call_g1",
+                        model_extra={"extra_content": {"google": {"thought_signature": "sig_g4"}}},
+                        function=types.SimpleNamespace(name="read_file", arguments='{"path":"a.txt"}', model_extra={}),
+                    )],
+                ),
+            )],
+        )
+        g_ch1 = types.SimpleNamespace(
+            usage=types.SimpleNamespace(prompt_tokens=120, completion_tokens=20),
+            choices=[types.SimpleNamespace(
+                finish_reason="tool_calls",
+                delta=types.SimpleNamespace(
+                    content=None,
+                    reasoning_content="",
+                    model_extra={},
+                    tool_calls=[types.SimpleNamespace(
+                        index=None,
+                        id="call_g2",
+                        model_extra={},
+                        function=types.SimpleNamespace(name="bash", arguments='{"command":"ls"}', model_extra={}),
+                    )],
+                ),
+            )],
+        )
+        acc_g.feed(g_ch0)
+        acc_g.feed(g_ch1)
+        g_msg = acc_g.build().to_assistant_message()
+        self.assertEqual(len(g_msg["tool_calls"]), 2)
+        self.assertEqual(g_msg["tool_calls"][0]["id"], "call_g1")
+        self.assertEqual(g_msg["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(g_msg["tool_calls"][0]["extra_content"], {"google": {"thought_signature": "sig_g4"}})
+        self.assertEqual(g_msg["tool_calls"][1]["id"], "call_g2")
+        self.assertEqual(g_msg["tool_calls"][1]["function"]["name"], "bash")
+        self.assertEqual(g_msg["tool_calls"][1]["function"]["arguments"], '{"command":"ls"}')
+
+        # Standard OpenAI adapters sending two distinct calls in one chunk OR switching id on index=0
+        acc_idx0 = harness._DeltaAccumulator()
+        acc_idx0.feed(types.SimpleNamespace(
+            usage=None,
+            choices=[types.SimpleNamespace(
+                finish_reason=None,
+                delta=types.SimpleNamespace(
+                    content=None,
+                    reasoning_content="",
+                    model_extra={},
+                    tool_calls=[
+                        types.SimpleNamespace(index=0, id="c_a", model_extra={}, function=types.SimpleNamespace(name="read_file", arguments='{"path":"x"}', model_extra={})),
+                        types.SimpleNamespace(index=0, id="c_b", model_extra={}, function=types.SimpleNamespace(name="bash", arguments='{"command":"id"}', model_extra={})),
+                    ],
+                ),
+            )],
+        ))
+        idx0_calls = acc_idx0.build().tool_calls
+        self.assertEqual([c["function"]["name"] for c in idx0_calls], ["read_file", "bash"])
+
     def test_signed_thinking_blocks_filter(self) -> None:
         filtered = harness.signed_thinking_blocks([
             {"type": "thinking", "thinking": "unsigned"},

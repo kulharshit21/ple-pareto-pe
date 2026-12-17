@@ -614,7 +614,9 @@ class _DeltaAccumulator:
         self.content_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.thinking_blocks: dict[int, dict[str, Any]] = {}
-        self.tool_calls: dict[int, dict[str, Any]] = {}
+        self.tool_calls_list: list[dict[str, Any]] = []
+        self._slot_by_idx: dict[int, int] = {}
+        self._slot_by_id: dict[str, int] = {}
         self.extra_content: dict[str, Any] | None = None
         self.finish_reason: str | None = None
         self.input_tokens = 0
@@ -676,21 +678,48 @@ class _DeltaAccumulator:
                     cur["signature"] = blk["signature"]
 
         tcs = getattr(delta, "tool_calls", None) or []
-        for tc in tcs:
-            tidx = int(getattr(tc, "index", 0) or 0)
-            entry = self.tool_calls.setdefault(
-                tidx,
-                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-            )
-            tc_id = getattr(tc, "id", None)
+        seen_idx_in_chunk: set[int] = set()
+        for pos, tc in enumerate(tcs):
+            raw_idx = getattr(tc, "index", None)
+            tc_id = str(getattr(tc, "id", None) or "")
+            fn = getattr(tc, "function", None)
+            fn_name = str(getattr(fn, "name", None) or "") if fn is not None else ""
+            slot: int | None = None
+
+            if tc_id and tc_id in self._slot_by_id:
+                slot = self._slot_by_id[tc_id]
+            elif raw_idx is not None:
+                tidx = int(raw_idx)
+                cand = self._slot_by_idx.get(tidx)
+                if cand is not None and tidx not in seen_idx_in_chunk:
+                    existing_id = self.tool_calls_list[cand]["id"]
+                    # New call_id or new function name after arguments already started means a distinct call sharing index 0
+                    if not (tc_id and existing_id and tc_id != existing_id) and not (
+                        fn_name and self.tool_calls_list[cand]["function"]["arguments"].strip() and tc_id
+                    ):
+                        slot = cand
+                seen_idx_in_chunk.add(tidx)
+            elif not tc_id and pos == 0 and self.tool_calls_list:
+                cand = len(self.tool_calls_list) - 1
+                if not (fn_name and self.tool_calls_list[cand]["function"]["arguments"].strip()):
+                    slot = cand
+
+            if slot is None:
+                slot = len(self.tool_calls_list)
+                self.tool_calls_list.append(
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
             if tc_id:
-                entry["id"] = tc_id
+                self._slot_by_id[tc_id] = slot
+                self.tool_calls_list[slot]["id"] = tc_id
+            if raw_idx is not None:
+                self._slot_by_idx[int(raw_idx)] = slot
+
+            entry = self.tool_calls_list[slot]
             tc_extra = getattr(tc, "model_extra", None) or {}
             if isinstance(tc_extra, dict) and tc_extra.get("extra_content"):
                 entry["extra_content"] = tc_extra["extra_content"]
-            fn = getattr(tc, "function", None)
             if fn is not None:
-                fn_name = getattr(fn, "name", None)
                 if fn_name:
                     entry["function"]["name"] += fn_name
                 fn_args = getattr(fn, "arguments", None)
@@ -703,7 +732,7 @@ class _DeltaAccumulator:
         return text_added
 
     def build(self) -> LLMReply:
-        tcs = [self.tool_calls[i] for i in sorted(self.tool_calls)]
+        tcs = list(self.tool_calls_list)
         tbs = [self.thinking_blocks[i] for i in sorted(self.thinking_blocks)]
         return LLMReply(
             content="".join(self.content_parts),
