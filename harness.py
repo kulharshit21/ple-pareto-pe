@@ -63,7 +63,7 @@ from tools.vision import (
     strip_all_images,
 )
 
-RETRY_WAITS = (3, 7, 15, 30, 45, 60, 90, 90, 90)
+RETRY_WAITS = (3, 7, 15, 30, 45, 60, 90, 90, 90, 120, 120, 120)
 DEFAULT_TOOL_RESULT_CHARS = 30_000
 DEFAULT_KEEP_RECENT_RESULTS = 12
 DEFAULT_MAX_IMAGES = 3
@@ -121,7 +121,8 @@ SYSTEM_PROMPT = (
     "crossings, and exact checklist item closure/open/held status.\n"
     "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
     "are mapped (within your first ~50–60 turns on long tasks), audit generated spreadsheets (`.xlsx`/`.xlsm`), "
-    "documents (`.docx`), or CAD/BIM outputs (zero `#REF!`/`#DIV/0!`), then refine.\n"
+    "documents (`.docx`), or CAD/BIM outputs (`.ifc`: check zero hard clashes against racks/structure/other trades AND "
+    "continuous spatial connectivity from every source/service entry to every consumer) (zero `#REF!`/`#DIV/0!`), then refine.\n"
     "5. Only cite verified files, identifiers, and numbers observed on disk; explicitly separate output-only "
     "results files from absent governing validation/QA run records (never claim absent source records exist). "
     "When multiple paths/regimes diverge (e.g., field-mean vs local hotspot), trace shared bulk/boundary/material "
@@ -1530,7 +1531,12 @@ class EngineeringAgent:
     ) -> tuple[bool, list[str]]:
         """Execute bounded, fresh-context, read-only Layer 2 PE Audit."""
         ledger_dump = self.ledger.render_compact(max_chars=3500) if self.ledger else "(none)"
-        manifest_excerpt = (self.manifest_text[:3500] + "\n...[truncated]") if len(self.manifest_text) > 3500 else (self.manifest_text or "(none)")
+        max_idx_chars = 10_000 if self.compact_at_tokens >= 60_000 else 4_000
+        manifest_excerpt = (
+            self.manifest_text[:max_idx_chars] + "\n...[truncated]"
+            if len(self.manifest_text) > max_idx_chars
+            else (self.manifest_text or "(none)")
+        )
         prior_block = ""
         turn_cap = self.cfg.pe_max_turns
         if prior_issues:
@@ -1859,7 +1865,16 @@ class EngineeringAgent:
                                 "on data already collected or generate your deliverables NOW."
                             ),
                         })
-                    elif same_tool_streak >= 6:
+                    elif same_tool_streak == 5:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "[CRITICAL LOOP WARNING] 5 identical tool calls detected; repeating again will abort. "
+                                "Switch approach immediately: inspect what deliverables exist inside your task workdir, "
+                                "write/fix remaining outputs cleanly, or finish with no tool calls so Layer 1 verification runs."
+                            ),
+                        })
+                    elif same_tool_streak >= 8:
                         end_reason = "loop_break"
                         break
                     continue
@@ -1900,6 +1915,7 @@ class EngineeringAgent:
                     timeout_sec=l1_tmo,
                     require_deliverables=_instruction_expects_files(self.session.instruction),
                     expected_zip_members=_extract_expected_zip_members(self.session.instruction),
+                    workdir=wd,
                 )
                 out_scripts = [
                     p for p in changed_paths

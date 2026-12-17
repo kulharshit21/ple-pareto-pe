@@ -262,7 +262,10 @@ def _check_one(p, label):
             stmts = getattr(jlog, "statements", None) or []
             if stmts:
                 first_msg = str(stmts[0].get("message") if isinstance(stmts[0], dict) else stmts[0]).replace("\n", " ")[:220]
-                issues.append(f"IFC EXPRESS schema validation failed ({len(stmts)} error(s)) in {label}; first: {first_msg}")
+                tip = ""
+                if "IfcDotProduct" in first_msg or "IfcAxis2Placement3D" in first_msg:
+                    tip = " (Tip: ensure Axis Z and RefDirection X in every IfcAxis2Placement3D are unit vectors perpendicular to each other: abs(dot(axis, ref)) <= 1e-6)"
+                issues.append(f"IFC EXPRESS schema validation failed ({len(stmts)} error(s)) in {label}; first: {first_msg}{tip}")
             else:
                 try:
                     import ifcopenshell.geom as _ig  # type: ignore
@@ -273,24 +276,38 @@ def _check_one(p, label):
                         g_set.set("use-world-coords", True)
                     except Exception:
                         g_set.set(g_set.USE_WORLD_COORDS, True)
-                    s_types = ("IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcFurniture", "IfcElectricDistributionBoard", "IfcUnitaryEquipment", "IfcFireSuppressionTerminal")
-                    m_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment", "IfcFlowFitting")
+                    s_strict_types = (
+                        "IfcColumn", "IfcBeam", "IfcFurniture", "IfcFurnishingElement",
+                        "IfcBuildingElementProxy", "IfcElectricDistributionBoard",
+                        "IfcUnitaryEquipment", "IfcEnergyConversionDevice",
+                        "IfcFlowMovingDevice", "IfcFlowStorageDevice",
+                    )
+                    s_shell_types = ("IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcRoof", "IfcFooting")
+                    m_types = ("IfcFlowSegment", "IfcPipeSegment", "IfcCableCarrierSegment", "IfcDuctSegment")
                     def _geom_aabbs(types):
                         boxes = []
+                        seen_ids = set()
                         for tp in types:
                             for el in model.by_type(tp):
-                                if time.monotonic() - t0 > 20.0 or len(boxes) >= 300:
+                                eid = el.id()
+                                if eid in seen_ids:
+                                    continue
+                                seen_ids.add(eid)
+                                if time.monotonic() - t0 > 24.0 or len(boxes) >= 1200:
                                     return boxes
                                 try:
                                     sh = _ig.create_shape(g_set, el)
                                     vs = sh.geometry.verts
                                     if vs and len(vs) >= 3:
                                         vx, vy, vz = vs[0::3], vs[1::3], vs[2::3]
-                                        boxes.append((getattr(el, "Name", None) or el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
+                                        nm = getattr(el, "Name", None) or el.is_a()
+                                        boxes.append((nm, el.is_a(), (min(vx), max(vx), min(vy), max(vy), min(vz), max(vz))))
                                 except Exception:
                                     pass
                         return boxes
-                    sb, mb = _geom_aabbs(s_types), _geom_aabbs(m_types)
+                    sb_strict = _geom_aabbs(s_strict_types)
+                    sb_shell = _geom_aabbs(s_shell_types)
+                    mb = _geom_aabbs(m_types)
                     # Check tessellation completeness on represented solid/routing elements (catches Unexpected topology / no_body)
                     body_types = (
                         "IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcRoof", "IfcFooting",
@@ -299,11 +316,14 @@ def _check_one(p, label):
                     )
                     geom_bad = []
                     geom_checked = 0
+                    seen_body_ids = set()
                     for tp in body_types:
                         for el in model.by_type(tp):
-                            if getattr(el, "Representation", None) is None:
+                            eid = el.id()
+                            if eid in seen_body_ids or getattr(el, "Representation", None) is None:
                                 continue
-                            if time.monotonic() - t0 > 19.0 or geom_checked >= 150:
+                            seen_body_ids.add(eid)
+                            if time.monotonic() - t0 > 24.0 or geom_checked >= 250:
                                 break
                             geom_checked += 1
                             try:
@@ -313,27 +333,50 @@ def _check_one(p, label):
                                     geom_bad.append(f"{getattr(el, 'Name', None) or el.is_a()} (empty verts)")
                             except Exception as gexc:
                                 geom_bad.append(f"{getattr(el, 'Name', None) or el.is_a()}: {str(gexc)[:90]}")
-                        if time.monotonic() - t0 > 19.0 or geom_checked >= 150:
+                        if time.monotonic() - t0 > 24.0 or geom_checked >= 250:
                             break
                     if geom_bad:
                         issues.append(
                             f"IFC geometry tessellation failed on {len(geom_bad)}/{geom_checked} represented product(s) in {label}; "
                             f"first: {geom_bad[0]}"
                         )
-                    if sb and mb:
-                        tol = 0.005
-                        clashes = []
-                        for mn, (ax0, ax1, ay0, ay1, az0, az1) in mb:
-                            for sn, (bx0, bx1, by0, by1, bz0, bz1) in sb:
-                                if (ax0 + tol < bx1 and bx0 + tol < ax1 and ay0 + tol < by1 and by0 + tol < ay1 and az0 + tol < bz1 and bz0 + tol < az1):
-                                    clashes.append(f"{mn} x {sn}")
+                    def _overlap(b1, b2, tol=0.01):
+                        return (b1[0] + tol < b2[1] and b2[0] + tol < b1[1] and b1[2] + tol < b2[3] and b2[2] + tol < b1[3] and b1[4] + tol < b2[5] and b2[4] + tol < b1[5])
+                    if mb:
+                        strict_clashes = []
+                        shell_clashes = []
+                        for mn, _mt, abox in mb:
+                            for sn, _st, bbox in sb_strict:
+                                if _overlap(abox, bbox, 0.01):
+                                    strict_clashes.append(f"{mn} x {sn}")
                                     break
-                        if len(clashes) > 5:
-                            s_z = (round(min(b[1][4] for b in sb), 2), round(max(b[1][5] for b in sb), 2))
-                            m_z = (round(min(b[1][4] for b in mb), 2), round(max(b[1][5] for b in mb), 2))
+                            for sn, _st, bbox in sb_shell:
+                                if _overlap(abox, bbox, 0.02):
+                                    shell_clashes.append(f"{mn} x {sn}")
+                                    break
+                        cross_clashes = []
+                        for i in range(len(mb)):
+                            n1, t1, b1 = mb[i]
+                            tag1 = re.split(r"[-_0-9:\s]+", n1.lower())[0]
+                            for j in range(i + 1, len(mb)):
+                                n2, t2, b2 = mb[j]
+                                tag2 = re.split(r"[-_0-9:\s]+", n2.lower())[0]
+                                if t1 == t2 and (not tag1 or not tag2 or len(tag1) <= 2 or len(tag2) <= 2 or tag1 == tag2):
+                                    continue
+                                if _overlap(b1, b2, 0.01):
+                                    cross_clashes.append(f"{n1} x {n2}")
+                                    if len(cross_clashes) >= 12:
+                                        break
+                            if len(cross_clashes) >= 12:
+                                break
+                        all_clashes = strict_clashes + cross_clashes + (shell_clashes if len(shell_clashes) > 2 else [])
+                        if all_clashes:
+                            all_sb = sb_strict + sb_shell
+                            s_z = (round(min(b[2][4] for b in all_sb), 2), round(max(b[2][5] for b in all_sb), 2)) if all_sb else ("?", "?")
+                            m_z = (round(min(b[2][4] for b in mb), 2), round(max(b[2][5] for b in mb), 2))
                             issues.append(
-                                f"IFC 3D clash check failed in {label}: {len(clashes)} routed MEP element(s) intersect "
-                                f"structure/equipment/sprinklers (unit_m={unit_m}, struct_Z={s_z}m, mep_Z={m_z}m; sample: {clashes[:4]})"
+                                f"IFC 3D clash check failed in {label}: {len(all_clashes)} intersection(s) against "
+                                f"racks/equipment/structure/other MEP trades (unit_m={unit_m}, struct_Z={s_z}m, mep_Z={m_z}m; sample: {all_clashes[:5]})"
                             )
                 except Exception:
                     pass
@@ -388,13 +431,19 @@ def _check_one(p, label):
                         n_low.startswith(("filesystem/", "app/", "output/", "/"))
                         or "/output/" in n_low
                     ):
+                        zdir = os.path.dirname(p) or "."
+                        zbase = os.path.basename(p)
                         issues.append(
-                            f"ZIP archive {label} contains workspace/output directory prefix '{n}' — rebuild archive from inside the output folder so deliverables sit at archive root"
+                            f"ZIP archive {label} contains workspace/output directory prefix '{n}' — rebuild cleanly from inside {zdir}: "
+                            f"`rm -f {zbase} && zip -rq {zbase} . -x '.keep' '*/.keep' '*.zip'`"
                         )
                         break
                     if os.path.basename(n_low) == ".keep" or n_low.startswith("__macosx/"):
+                        zdir = os.path.dirname(p) or "."
+                        zbase = os.path.basename(p)
                         issues.append(
-                            f"ZIP archive {label} contains unwanted placeholder/system file '{n}' — exclude '.keep' and rebuild"
+                            f"ZIP archive {label} contains unwanted placeholder/system file '{n}' — delete and rebuild without '.keep': "
+                            f"`cd {zdir} && rm -f {zbase} && zip -rq {zbase} . -x '.keep' '*/.keep' '*.zip'`"
                         )
                         break
                 if os.path.basename(p).lower() == "submission.zip" and expected_zip_members:
@@ -447,9 +496,13 @@ PE_SYSTEM_PROMPT = (
     "- `read_file` works on directories (lists entries) AND automatically extracts structured text/tables from "
     "`.docx` and sheets/formulas/cached values from `.xlsx`/`.xlsm`/`.pptx` — never ask the worker to invent "
     "unrequested `.txt`/`.pdf` twins.\n"
-    "- Spot-check authoritative source input documents (key PDFs/CSVs/criteria listed in Workspace Index) against "
-    "deliverables on disk inside the authoritative task workdir.\n"
-    "- Look specifically for unverified numbers, fabricated or unverified file/run-ID citations (distinguish "
+    "- Spot-check authoritative source input documents (approval letters, permit conditions, correspondence/emails, "
+    "addenda, key PDFs, schedules, and criteria across ALL folders in Workspace Index) against deliverables on disk "
+    "inside the authoritative task workdir.\n"
+    "- For BIM/IFC routing deliverables (`*.ifc`), verify both 3D clearance/zero hard clashes (racks, equipment, "
+    "structure, and cross-trade MEP) AND continuous physical connectivity from source/service entry to every served consumer.\n"
+    "- Look specifically for unverified numbers, omitted governing condition numbers/approving agencies/filing deadlines, "
+    "fabricated or unverified file/run-ID citations (distinguish "
     "results-output CSVs on disk vs absent governing validation/QA run records and require explicit disclosure), "
     "off-by-one/row-vs-step index errors (e.g., 1-based row N vs 0-based time t=N-1), sign/unit flips, checklist "
     "item CLOSED/OPEN/HELD contradictions, incomplete shared vs local causal mechanisms (do not pin field-wide "
@@ -562,6 +615,7 @@ async def run_layer1_audit(
     timeout_sec: int = 30,
     require_deliverables: bool = True,
     expected_zip_members: list[str] | None = None,
+    workdir: str = "",
 ) -> tuple[bool, list[str], list[str]]:
     """Run deterministic L1 audit over newly created/modified files + unresolved hard constraints.
 
@@ -580,9 +634,10 @@ async def run_layer1_audit(
     )
     if require_deliverables:
         if not changed:
+            wd_hint = (workdir.rstrip("/") + "/output/") if workdir else "output/"
             issues.append(
-                "No modified or newly created deliverable files were detected. "
-                "Create all required output files under /app/output/ (or the exact target path in the prompt) before finishing."
+                "No modified or newly created deliverable files were detected inside task workdir. "
+                f"Create all required output files under `{wd_hint}` (or the exact target path in the prompt inside `{workdir or '.'}`, NEVER outside workdir) before finishing."
             )
         else:
             has_deliverable = any(

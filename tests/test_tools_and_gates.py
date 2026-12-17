@@ -54,7 +54,7 @@ class _MockSession:
         if "mkdir -p /tmp/_ple_runtime" in adapted:
             (self.tmp_dir / "_runtime").mkdir(exist_ok=True)
             return {"exit_code": 0, "output": "", "truncated": False, "timed_out": False}
-        if "rm -f " in adapted:
+        if adapted.lstrip().startswith("rm -f "):
             for tok in shlex.split(adapted)[2:]:
                 p = self._resolve(tok)
                 if p.exists():
@@ -635,6 +635,7 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertIn("workspace/output directory prefix", joined_sz)
                     self.assertIn("foundation_geometry.json", joined_sz)
                     self.assertIn("no data rows", joined_sz)
+                    self.assertIn("rm -f", joined_sz)
 
                     with _zf.ZipFile(sub_zip, "w") as zf:
                         zf.writestr("disposition_register.csv", "a,b\n1,2\n")
@@ -693,7 +694,7 @@ class TestToolsAndGates(unittest.TestCase):
                     loop_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 10})
                     loop_agent = _InfiniteBashAgent(sess_loop, loop_cfg, client=object())  # type: ignore[arg-type]
                     await loop_agent.solve()
-                    self.assertEqual(loop_agent.turns, 6)
+                    self.assertEqual(loop_agent.turns, 8)
 
                 class _TwoTurnCapAgent(harness.EngineeringAgent):
                     async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
@@ -736,6 +737,21 @@ class TestToolsAndGates(unittest.TestCase):
                 compacted = await agent2.compact(msgs_short, force=True)
                 self.assertTrue(compacted)
                 self.assertLess(len(msgs_short), 12)
+
+                # Verify workdir-aware missing-deliverables L1 hint (never /app/output/ when workdir=/filesystem/task)
+                with tempfile.TemporaryDirectory() as empty_tmp:
+                    empty_sess = _MockSession(Path(empty_tmp))
+                    empty_sess.workdir = "/filesystem/dc_structural__shoring__blind"
+                    ok_empty, issues_empty, _ = await pe_gate.run_layer1_audit(
+                        empty_sess,
+                        {},
+                        None,
+                        require_deliverables=True,
+                        workdir=empty_sess.workdir,
+                    )
+                    self.assertFalse(ok_empty)
+                    self.assertTrue(any("/filesystem/dc_structural__shoring__blind/output/" in it for it in issues_empty))
+                    self.assertEqual(len(harness.RETRY_WAITS), 12)
 
         asyncio.run(_run())
 
