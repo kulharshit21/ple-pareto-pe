@@ -656,6 +656,27 @@ class TestToolsAndGates(unittest.TestCase):
                 syn_out, _ = await syn_agent.run_tool("bash", json.dumps({"command": 'python3 -c "print("""hi)"'}))
                 self.assertIn("write_file", json.loads(syn_out).get("hint", ""))
 
+                # Test L1 rejecting IFC solution.py ignoring sys.argv[1] and empty IFC stub files
+                with tempfile.TemporaryDirectory() as td_ifc:
+                    sess_ifc = _MockSession(Path(td_ifc))
+                    out_ifc_dir = Path(td_ifc) / "output"
+                    out_ifc_dir.mkdir(parents=True, exist_ok=True)
+                    sol_ignore = out_ifc_dir / "solution.py"
+                    sol_ignore.write_text("# uses model.ifc\nopen('model.ifc','w').write('x')\n", encoding="utf-8")
+                    ok_ig, issues_ig, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger)
+                    self.assertFalse(ok_ig)
+                    self.assertIn("sys.argv[1]", "\n".join(issues_ig))
+
+                    sol_ignore.write_text(
+                        "import sys\n"
+                        "out = sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'\n"
+                        "open(out, 'w').write('ISO-10303-21;\\nHEADER;\\nFILE_SCHEMA((\"IFC4\"));\\nENDSEC;\\nDATA;\\nENDSEC;\\nEND-ISO-10303-21;\\n')\n",
+                        encoding="utf-8",
+                    )
+                    ok_stub, issues_stub, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger)
+                    self.assertFalse(ok_stub)
+                    self.assertIn("Empty IFC model", "\n".join(issues_stub))
+
                 class _InfiniteBashAgent(harness.EngineeringAgent):
                     async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
                         return harness.LLMReply(

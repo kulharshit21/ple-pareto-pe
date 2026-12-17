@@ -216,14 +216,13 @@ def _check_one(p, label):
                             f"Deliverable script {label} failed on execution (exit {proc.returncode}): {err_tail}"
                         )
                 elif uses_ifc:
-                    cand_ifc = None
-                    sib_ifc = os.path.join(os.path.dirname(p), "model.ifc")
                     if tmp_ifc and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
-                        cand_ifc = tmp_ifc
-                    elif os.path.isfile(sib_ifc) and os.path.getsize(sib_ifc) > 0 and sib_ifc not in paths:
-                        cand_ifc = sib_ifc
-                    if cand_ifc:
-                        _check_one(cand_ifc, f"{label} -> model.ifc")
+                        _check_one(tmp_ifc, f"{label} -> model.ifc")
+                    else:
+                        issues.append(
+                            f"Deliverable script {label} exited 0 without writing an IFC to sys.argv[1] ({tmp_ifc}); "
+                            "write output IFC to sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'."
+                        )
             except subprocess.TimeoutExpired:
                 pass
             except Exception as exc:
@@ -250,6 +249,14 @@ def _check_one(p, label):
             import ifcopenshell  # type: ignore
             import ifcopenshell.validate  # type: ignore
             model = ifcopenshell.open(p)
+            n_proj = len(model.by_type("IfcProject"))
+            n_prod = len(model.by_type("IfcProduct"))
+            if n_proj == 0 or n_prod == 0:
+                issues.append(
+                    f"Empty IFC model in {label} ({n_proj} IfcProject, {n_prod} IfcProduct) — "
+                    "populate project hierarchy and 3D physical/MEP elements!"
+                )
+                return
             jlog = ifcopenshell.validate.json_logger()
             ifcopenshell.validate.validate(model, jlog, express_rules=True)
             stmts = getattr(jlog, "statements", None) or []
@@ -332,9 +339,15 @@ def _check_one(p, label):
                     pass
         except ImportError:
             with open(p, "rb") as f:
-                txt = f.read(2048).decode("utf-8", "ignore")
+                txt = f.read(65536).decode("utf-8", "ignore")
             if "ISO-10303-21" not in txt or "FILE_SCHEMA" not in txt:
                 issues.append(f"Invalid IFC header in {label}")
+            else:
+                n_ents = sum(1 for ln in txt.splitlines() if ln.lstrip().startswith("#") and "=" in ln)
+                if n_ents < 3:
+                    issues.append(
+                        f"Empty IFC model in {label} ({n_ents} STEP entities) — populate project hierarchy and 3D physical/MEP elements!"
+                    )
         except Exception as exc:
             issues.append(f"Invalid IFC deliverable {label}: {type(exc).__name__}: {exc}")
     elif ext == ".dxf":
