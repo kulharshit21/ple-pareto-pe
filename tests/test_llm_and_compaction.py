@@ -282,6 +282,45 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(rep.tool_calls[0]["id"], "call_9")
             self.assertEqual(rep.tool_calls[0]["function"]["arguments"], '{"command":"pwd"}')
 
+            # Streamed APIError with status_code=None (e.g. NIM multimodal disabled) still triggers remedy()
+            self.assertFalse(harness.is_vision_capable("nvidia/nemotron-3-ultra-550b-a55b"))
+            stream_calls = {"n": 0}
+
+            async def _stream_ok(**kwargs):
+                stream_calls["n"] += 1
+                if stream_calls["n"] == 1:
+                    raise harness.openai.APIError(
+                        "Received multimodal data but multimodal processing is not enabled",
+                        request=None,  # type: ignore[arg-type]
+                        body=None,
+                    )
+
+                async def _ok_chunks():
+                    yield types.SimpleNamespace(
+                        usage=types.SimpleNamespace(prompt_tokens=10, completion_tokens=2),
+                        choices=[types.SimpleNamespace(finish_reason="stop", delta=types.SimpleNamespace(content="recovered", reasoning_content="", model_extra={}, tool_calls=[]))],
+                    )
+
+                return _ok_chunks()
+
+            stream_agent = harness.EngineeringAgent(
+                sess,
+                harness.HarnessConfig(**{**cfg.__dict__, "model": "nvidia/custom-stream-text"}),
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_stream_ok)),
+                    responses=types.SimpleNamespace(create=_resp_create),
+                    close=lambda: asyncio.sleep(0),
+                ),
+            )
+            stream_agent.use_responses_api = False
+            smsgs = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+            ]
+            srep = await stream_agent.complete(smsgs, tools=None, role_label="worker")
+            self.assertTrue(stream_agent.vision_runtime_disabled)
+            self.assertEqual(srep.content, "recovered")
+
             # Compact preserves ledger dump & honors exact last_real_tokens tracker
             long_msgs = list(msgs) + [
                 {"role": "assistant", "content": "turn1"},

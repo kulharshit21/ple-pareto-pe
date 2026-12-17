@@ -18,7 +18,7 @@ MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_DIM = 2048
 MAX_READ_FILE_BYTES = 8_500_000
 
-NON_VISION_HINTS = ("gpt-oss", "deepseek-v4-pro", "deepseek-reasoner")
+NON_VISION_HINTS = ("gpt-oss", "deepseek-v4-pro", "deepseek-reasoner", "nemotron-3-ultra")
 
 _VISION_SEM = asyncio.Semaphore(1)
 

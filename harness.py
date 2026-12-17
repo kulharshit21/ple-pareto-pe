@@ -1185,8 +1185,24 @@ class EngineeringAgent:
             except Exception as exc:
                 last_exc = exc
                 status, msg = _error_status_and_msg(exc)
-                # Reactive 400 recovery (`remedy()`)
-                if status in (400, 404, 422):
+                # Reactive 400 / streamed APIError recovery (`remedy()`)
+                is_remediable_stream_err = status is None and isinstance(exc, openai.APIError) and any(
+                    k in msg
+                    for k in (
+                        "multimodal",
+                        "image_url",
+                        "vision",
+                        "context",
+                        "token",
+                        "too long",
+                        "maximum",
+                        "max_completion_tokens",
+                        "reasoning_effort",
+                        "cache_control",
+                        "responses",
+                    )
+                )
+                if status in (400, 404, 422) or is_remediable_stream_err:
                     if ("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api):
                         self.use_responses_api = True
                         continue
