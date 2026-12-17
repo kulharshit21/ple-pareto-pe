@@ -93,6 +93,8 @@ from xml.etree import ElementTree as ET
 
 t0 = time.monotonic()
 paths = json.loads(sys.argv[1])
+expected_zip_members = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+checked_labels = set()
 err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
 issues = []
 
@@ -141,6 +143,9 @@ def _xlsx_sheet_error_token(xml_bytes, shared):
 def _check_one(p, label):
     if time.monotonic() - t0 > 22.0 or not os.path.isfile(p):
         return
+    if label in checked_labels:
+        return
+    checked_labels.add(label)
     sz = os.path.getsize(p)
     if sz == 0:
         issues.append(f"Empty 0-byte deliverable: {label}")
@@ -192,9 +197,12 @@ def _check_one(p, label):
             and ("/output/" in p_norm or "/submission/" in p_norm)
         ):
             import subprocess
+            uses_ifc = (b"ifcopenshell" in src_bytes or b".ifc" in src_bytes)
+            tmp_ifc = "/tmp/_ple_l1_model.ifc" if uses_ifc else None
+            cmd_py = [sys.executable, p, tmp_ifc] if tmp_ifc else [sys.executable, p]
             try:
                 proc = subprocess.run(
-                    [sys.executable, p],
+                    cmd_py,
                     cwd=os.path.dirname(p) or "/app",
                     capture_output=True,
                     text=True,
@@ -207,10 +215,25 @@ def _check_one(p, label):
                         issues.append(
                             f"Deliverable script {label} failed on execution (exit {proc.returncode}): {err_tail}"
                         )
+                elif uses_ifc:
+                    cand_ifc = None
+                    sib_ifc = os.path.join(os.path.dirname(p), "model.ifc")
+                    if tmp_ifc and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
+                        cand_ifc = tmp_ifc
+                    elif os.path.isfile(sib_ifc) and os.path.getsize(sib_ifc) > 0 and sib_ifc not in paths:
+                        cand_ifc = sib_ifc
+                    if cand_ifc:
+                        _check_one(cand_ifc, f"{label} -> model.ifc")
             except subprocess.TimeoutExpired:
                 pass
             except Exception as exc:
                 issues.append(f"Deliverable script {label} execution check error: {exc}")
+            finally:
+                if tmp_ifc and os.path.exists(tmp_ifc):
+                    try:
+                        os.remove(tmp_ifc)
+                    except OSError:
+                        pass
     elif ext == ".json":
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -261,6 +284,35 @@ def _check_one(p, label):
                                     pass
                         return boxes
                     sb, mb = _geom_aabbs(s_types), _geom_aabbs(m_types)
+                    # Check tessellation completeness on represented solid/routing elements (catches Unexpected topology / no_body)
+                    body_types = (
+                        "IfcSlab", "IfcColumn", "IfcBeam", "IfcWall", "IfcRoof", "IfcFooting",
+                        "IfcBuildingElementProxy", "IfcFurniture", "IfcDistributionElement",
+                        "IfcFlowSegment", "IfcFlowFitting", "IfcFlowTerminal",
+                    )
+                    geom_bad = []
+                    geom_checked = 0
+                    for tp in body_types:
+                        for el in model.by_type(tp):
+                            if getattr(el, "Representation", None) is None:
+                                continue
+                            if time.monotonic() - t0 > 19.0 or geom_checked >= 150:
+                                break
+                            geom_checked += 1
+                            try:
+                                sh = _ig.create_shape(g_set, el)
+                                vs = getattr(sh.geometry, "verts", None) if sh and getattr(sh, "geometry", None) else None
+                                if not vs or len(vs) < 9:
+                                    geom_bad.append(f"{getattr(el, 'Name', None) or el.is_a()} (empty verts)")
+                            except Exception as gexc:
+                                geom_bad.append(f"{getattr(el, 'Name', None) or el.is_a()}: {str(gexc)[:90]}")
+                        if time.monotonic() - t0 > 19.0 or geom_checked >= 150:
+                            break
+                    if geom_bad:
+                        issues.append(
+                            f"IFC geometry tessellation failed on {len(geom_bad)}/{geom_checked} represented product(s) in {label}; "
+                            f"first: {geom_bad[0]}"
+                        )
                     if sb and mb:
                         tol = 0.005
                         clashes = []
@@ -296,6 +348,14 @@ def _check_one(p, label):
             pass
         except Exception as exc:
             issues.append(f"Corrupted DXF {label}: {type(exc).__name__}: {exc}")
+    elif ext in (".csv", ".md") and "!" in label:
+        with open(p, "rb") as f:
+            txt_raw = f.read(1024 * 1024).decode("utf-8", "replace")
+        lines_ne = [ln for ln in txt_raw.splitlines() if ln.strip()]
+        if ext == ".csv" and len(lines_ne) < 2:
+            issues.append(f"CSV deliverable {label} has no data rows (found {len(lines_ne)} non-empty line(s))")
+        elif ext == ".md" and len(txt_raw.strip()) < 20:
+            issues.append(f"Markdown deliverable {label} appears too short/empty ({len(txt_raw.strip())} chars)")
     elif ext == ".zip":
         tmp_z = None
         try:
@@ -308,7 +368,31 @@ def _check_one(p, label):
                 if not names:
                     issues.append(f"Empty ZIP deliverable: {label}")
                     return
-                check_exts = (".xlsx", ".xlsm", ".docx", ".json", ".pdf", ".ifc", ".dxf")
+                for n in names:
+                    n_norm = n.replace("\\", "/")
+                    n_low = n_norm.lower()
+                    if (
+                        n_low.startswith(("filesystem/", "app/", "output/", "/"))
+                        or "/output/" in n_low
+                    ):
+                        issues.append(
+                            f"ZIP archive {label} contains workspace/output directory prefix '{n}' — rebuild archive from inside the output folder so deliverables sit at archive root"
+                        )
+                        break
+                    if os.path.basename(n_low) == ".keep" or n_low.startswith("__macosx/"):
+                        issues.append(
+                            f"ZIP archive {label} contains unwanted placeholder/system file '{n}' — exclude '.keep' and rebuild"
+                        )
+                        break
+                if os.path.basename(p).lower() == "submission.zip" and expected_zip_members:
+                    present_low = {os.path.basename(n).lower() for n in names} | {n.lower() for n in names}
+                    missing = [m for m in expected_zip_members if m.lower() not in present_low]
+                    if missing:
+                        issues.append(
+                            f"ZIP archive {label} is missing required deliverable(s): {', '.join(missing[:8])} "
+                            f"(found: {', '.join(names[:8])})"
+                        )
+                check_exts = (".xlsx", ".xlsm", ".docx", ".json", ".pdf", ".ifc", ".dxf", ".csv", ".md")
                 targets = [n for n in names if os.path.splitext(n)[1].lower() in check_exts][:30]
                 if targets:
                     tmp_z = tempfile.mkdtemp(prefix="_ple_l1_zip_")
@@ -464,6 +548,7 @@ async def run_layer1_audit(
     ledger: FactLedger | None,
     timeout_sec: int = 30,
     require_deliverables: bool = True,
+    expected_zip_members: list[str] | None = None,
 ) -> tuple[bool, list[str], list[str]]:
     """Run deterministic L1 audit over newly created/modified files + unresolved hard constraints.
 
@@ -505,7 +590,7 @@ async def run_layer1_audit(
 
     if changed:
         cmd = (
-            f"python3 - {shlex.quote(json.dumps(changed[:80]))} <<'__PLE_L1_EOF__'\n"
+            f"python3 - {shlex.quote(json.dumps(changed[:80]))} {shlex.quote(json.dumps(expected_zip_members or []))} <<'__PLE_L1_EOF__'\n"
             + _L1_CHECK_FILES_SCRIPT
             + "\n__PLE_L1_EOF__\n"
         )

@@ -615,6 +615,47 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertFalse(ok_zj)
                     self.assertIn("rebuild submission_json.zip", "\n".join(issues_zj))
 
+                    # Test submission.zip path-prefix, .keep junk, empty CSV, and missing extracted archive deliverables
+                    sub_zip = Path(td_zip) / "submission.zip"
+                    with _zf.ZipFile(sub_zip, "w") as zf:
+                        zf.writestr("filesystem/task/output/disposition_register.csv", "a,b\n")
+                        zf.writestr(".keep", "")
+                    zip_prompt = (
+                        "# Deliverable\nWrite `output/submission.zip` containing at its root:\n"
+                        "1. `disposition_register.csv`\n"
+                        "**2. `foundation_geometry.json`**\n"
+                    )
+                    exp_zip = harness._extract_expected_zip_members(zip_prompt)
+                    self.assertEqual(exp_zip, ["disposition_register.csv", "foundation_geometry.json"])
+                    ok_sz, issues_sz, _ = await pe_gate.run_layer1_audit(
+                        sess_z, {}, agent2.ledger, expected_zip_members=exp_zip,
+                    )
+                    self.assertFalse(ok_sz)
+                    joined_sz = "\n".join(issues_sz)
+                    self.assertIn("workspace/output directory prefix", joined_sz)
+                    self.assertIn("foundation_geometry.json", joined_sz)
+                    self.assertIn("no data rows", joined_sz)
+
+                    with _zf.ZipFile(sub_zip, "w") as zf:
+                        zf.writestr("disposition_register.csv", "a,b\n1,2\n")
+                        zf.writestr("foundation_geometry.json", '{"pads": []}')
+                    bad_z.unlink()
+                    ok_sz_good, issues_sz_good, _ = await pe_gate.run_layer1_audit(
+                        sess_z, {}, agent2.ledger, expected_zip_members=exp_zip,
+                    )
+                    self.assertTrue(ok_sz_good, msg=f"unexpected issues: {issues_sz_good}")
+
+                # Test multiline python3 -c SyntaxError emits clean write_file hint
+                class _SyntaxBashSession(_MockSession):
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        self.exec_calls.append(cmd)
+                        return {"exit_code": 2, "stdout": "", "stderr": '  File "<string>", line 2\nSyntaxError: unterminated string literal'}
+
+                syn_sess = _SyntaxBashSession(Path(td))
+                syn_agent = harness.EngineeringAgent(syn_sess, cfg, client=object())  # type: ignore[arg-type]
+                syn_out, _ = await syn_agent.run_tool("bash", json.dumps({"command": 'python3 -c "print("""hi)"'}))
+                self.assertIn("write_file", json.loads(syn_out).get("hint", ""))
+
                 class _InfiniteBashAgent(harness.EngineeringAgent):
                     async def complete(self, messages, tools, *, role_label="worker", update_final=True):  # type: ignore[override]
                         return harness.LLMReply(

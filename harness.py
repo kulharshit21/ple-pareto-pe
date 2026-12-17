@@ -18,6 +18,7 @@ import copy
 import dataclasses
 import json
 import os
+import random
 import re
 import shlex
 import sys
@@ -62,7 +63,7 @@ from tools.vision import (
     strip_all_images,
 )
 
-RETRY_WAITS = (2, 5, 12, 25, 45, 65)
+RETRY_WAITS = (3, 7, 15, 30, 45, 60, 90, 90, 90)
 DEFAULT_TOOL_RESULT_CHARS = 30_000
 DEFAULT_KEEP_RECENT_RESULTS = 12
 DEFAULT_MAX_IMAGES = 3
@@ -203,8 +204,6 @@ BASE_TOOLS: list[dict[str, Any]] = [
 
 def _instruction_expects_files(instruction: str) -> bool:
     """Return True if task instruction requests file creation or output artifacts."""
-    import re
-
     low = (instruction or "").lower()
     if any(
         tok in low
@@ -221,6 +220,35 @@ def _instruction_expects_files(instruction: str) -> bool:
         r"drawing|sheet|table|plan|model|calculations)\b",
         low,
     ))
+
+
+def _extract_expected_zip_members(instruction: str) -> list[str]:
+    """Extract unambiguous required root deliverable filenames when instruction specifies submission.zip."""
+    text = instruction or ""
+    if "submission.zip" not in text.lower():
+        return []
+    m_sec = re.search(
+        r"(?im)^#{1,3}\s*(?:Deliverable(?:s)?|Part\s*2\b).*$",
+        text,
+    )
+    scope = text[m_sec.start():] if m_sec else text
+    members: list[str] = []
+    seen: set[str] = set()
+    for line in scope.splitlines():
+        s = line.strip()
+        if not re.match(r"^(?:\d+\.|\*|-|\||#{2,4}\s*(?:\d+\.)?)\s*", s):
+            continue
+        for fn in re.findall(r"`([A-Za-z0-9_.-]+\.(?:csv|json|xlsx|xlsm|md|dxf|pdf|docx|txt))`", s):
+            fn_low = fn.lower()
+            if fn_low == "submission.zip" or fn_low.endswith("_template.xlsx") or fn_low.endswith(".schema.json"):
+                continue
+            if "/" in fn:
+                continue
+            if re.match(r"^(?:[*_`]*\d+\.\s*[*_`]*|[-*]\s*[*_`]*|\|\s*[*_`]*|#{2,4}\s*(?:\d+\.\s*)?[*_`]*)" + re.escape(fn), s):
+                if fn_low not in seen:
+                    seen.add(fn_low)
+                    members.append(fn)
+    return members
 
 
 MCP_FIND_SCHEMA: dict[str, Any] = {
@@ -1129,16 +1157,19 @@ class EngineeringAgent:
 
                 # Transient retry (408, 409, 429, 5xx, network/stream drops)
                 if _is_retryable_llm_error(exc, status) and transient_retries < len(RETRY_WAITS):
-                    wait = float(RETRY_WAITS[transient_retries])
+                    wait = float(RETRY_WAITS[transient_retries]) + random.uniform(0.5, 4.5)
                     transient_retries += 1
-                    resp = getattr(exc, "response", None)
-                    hdrs = getattr(resp, "headers", None) or {}
-                    ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
-                    if status == 429 and ra is not None:
-                        try:
-                            wait = max(wait, min(90.0, float(ra) + 1.0))
-                        except Exception:
-                            pass
+                    if status == 429:
+                        resp = getattr(exc, "response", None)
+                        hdrs = getattr(resp, "headers", None) or {}
+                        ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
+                        if ra is not None:
+                            try:
+                                wait = max(wait, min(95.0, float(ra) + 1.0))
+                            except Exception:
+                                pass
+                        elif transient_retries >= 2:
+                            wait = max(wait, 15.0 + random.uniform(1.0, 6.0))
                     rem = self.usable_time_left()
                     if rem is not None:
                         if rem <= 2.0:
@@ -1245,6 +1276,18 @@ class EngineeringAgent:
             res = await self.session.exec(cmd, timeout_sec=tmo)
             self.bash_calls_done += 1
             self.last_bash_turn = self.turns
+            if (
+                not exec_succeeded(res)
+                and ("python3 -c" in cmd or "python -c" in cmd)
+                and isinstance(res, dict)
+            ):
+                out_low = exec_output(res).lower()
+                if any(tok in out_low for tok in ("syntaxerror", "unterminated", "command not found")):
+                    res = dict(res)
+                    res["hint"] = (
+                        "Multiline python3 -c shell quoting failed. Write a clean .py script using `write_file` "
+                        "(e.g. /tmp/gen.py) and execute `python3 /tmp/gen.py` via bash instead."
+                    )
             return clip(json.dumps(res), self.cfg.tool_result_chars), None
 
         if name == "read_file":
@@ -1838,6 +1881,7 @@ class EngineeringAgent:
                     self.ledger,
                     timeout_sec=l1_tmo,
                     require_deliverables=_instruction_expects_files(self.session.instruction),
+                    expected_zip_members=_extract_expected_zip_members(self.session.instruction),
                 )
                 out_scripts = [
                     p for p in changed_paths
