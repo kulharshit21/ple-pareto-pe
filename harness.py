@@ -935,6 +935,11 @@ class EngineeringAgent:
         self.baseline_snapshot: dict[str, dict[str, int]] = {}
         self.manifest_text = ""
         self.compact_at_tokens = default_compact_at(cfg.model)
+        self.tool_char_limit = (
+            min(cfg.tool_result_chars, 16_000)
+            if self.compact_at_tokens <= 40_000
+            else cfg.tool_result_chars
+        )
         self.mask_at_tokens = max(20_000, int(self.compact_at_tokens * 0.70))
         self.next_mask_est = self.mask_at_tokens
         out_cap = _env_int("PLE_MAX_OUTPUT_TOKENS", 0, lo=0)
@@ -1098,6 +1103,7 @@ class EngineeringAgent:
         """Execute LLM request with retry waits, 400 `remedy()`, and Responses fallback."""
         last_exc: Exception | None = None
         transient_retries = 0
+        shrink_attempts = 0
         for _ in range(len(RETRY_WAITS) + 6):
             usable = self.usable_time_left()
             if usable is not None and usable <= 1.0 and role_label != "wrapup":
@@ -1151,7 +1157,14 @@ class EngineeringAgent:
                         else:
                             if self.max_tokens_cap is None or self.max_tokens_cap > 8192:
                                 self.max_tokens_cap = 8192
+                            shrink_attempts += 1
                             await self.compact(messages, force=True)
+                            if shrink_attempts >= 2:
+                                for m in messages[2:]:
+                                    if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 2500:
+                                        m["content"] = clip(m["content"], 2500)
+                                self.last_real_tokens = 0
+                                self.last_real_msg_idx = 0
                         continue
                     raise
 
@@ -1214,6 +1227,11 @@ class EngineeringAgent:
         head = messages[:2]
         dropped = messages[2:cut]
         tail = messages[cut:]
+        if force or self.compact_at_tokens <= 40_000:
+            cap_tail = 5_000 if force else 8_000
+            for m in tail:
+                if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > cap_tail:
+                    m["content"] = clip(m["content"], cap_tail)
 
         summary_text = ""
         try:
@@ -1288,7 +1306,7 @@ class EngineeringAgent:
                         "Multiline python3 -c shell quoting failed. Write a clean .py script using `write_file` "
                         "(e.g. /tmp/gen.py) and execute `python3 /tmp/gen.py` via bash instead."
                     )
-            return clip(json.dumps(res), self.cfg.tool_result_chars), None
+            return clip(json.dumps(res), self.tool_char_limit), None
 
         if name == "read_file":
             path = str(args.get("path") or "").strip()
@@ -1304,7 +1322,7 @@ class EngineeringAgent:
                 numbered_obs = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sliced_obs))
                 return clip(
                     f"[{path}] Showing lines {offset}-{end_obs} of {len(obs_lines)}:\n{numbered_obs}",
-                    self.cfg.tool_result_chars,
+                    self.tool_char_limit,
                 ), None
             ext = os.path.splitext(path)[1].lower()
             if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
@@ -1318,7 +1336,7 @@ class EngineeringAgent:
                 ok_read, formatted = extract_readable_file(raw, path, offset=offset, limit=limit)
                 if not ok_read:
                     return formatted, None
-                return clip(formatted, self.cfg.tool_result_chars), None
+                return clip(formatted, self.tool_char_limit), None
             except Exception as exc:
                 msg_low = str(exc).lower()
                 if isinstance(exc, IsADirectoryError) or ("is a directory" in msg_low and not isinstance(exc, FileNotFoundError)):

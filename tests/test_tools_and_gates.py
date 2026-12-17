@@ -714,9 +714,13 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertEqual(cap_agent.turns, 3)
                     self.assertTrue(cap_agent.turn_wrapup_warned)
 
-                # Test qwen3-8b context budget + force=True emergency compaction below keep_recent=12
+                # Test qwen3-8b context budget, 16k compact tool cap, + force=True emergency compaction
                 self.assertEqual(dict(harness.CONTEXT_LIMITS)["qwen3-8b"], 40_960)
                 self.assertEqual(harness.default_compact_at("qwen3-8b-awq"), 28_000)
+                self.assertLessEqual(agent2.tool_char_limit, cfg.tool_result_chars)
+                qwen_cfg = harness.HarnessConfig(**{**cfg.__dict__, "model": "qwen3-8b-awq", "tool_result_chars": 30_000})
+                qwen_agent = harness.EngineeringAgent(sess, qwen_cfg, client=object())  # type: ignore[arg-type]
+                self.assertEqual(qwen_agent.tool_char_limit, 16_000)
                 msgs_short = [
                     {"role": "system", "content": "sys"},
                     {"role": "user", "content": "task"},
