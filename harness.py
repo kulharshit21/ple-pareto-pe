@@ -782,6 +782,21 @@ def _parse_context_limit_from_error(msg: str) -> int | None:
     return None
 
 
+def _parse_image_limit_from_error(msg: str) -> int | None:
+    m = re.search(
+        r"at most\s+(\d+)\s*image|max(?:imum)?(?:\s+of)?\s+(\d+)\s*image|"
+        r"more than\s+(\d+)\s*image|exceeds?\s+(\d+)\s*image|"
+        r"(\d+)\s*images?\s*(?:max|maximum|limit|allowed|per\s+prompt)",
+        msg,
+    )
+    if not m:
+        return None
+    for g in m.groups():
+        if g and int(g) >= 1:
+            return int(g)
+    return None
+
+
 def find_safe_compact_cut(messages: list[dict[str, Any]], keep_recent: int = DEFAULT_KEEP_RECENT_RESULTS) -> int:
     """Find largest cut index >= 2 so `messages[cut:]` keeps >= keep_recent items without splitting tool batches."""
     if len(messages) <= 4:
@@ -1007,6 +1022,7 @@ class EngineeringAgent:
         self.use_responses_api = False
         self.cache_runtime_enabled = cfg.enable_cache
         self.vision_runtime_disabled = not is_vision_capable(cfg.model)
+        self.provider_image_cap: int | None = None
         self.total_budget_sec = session.time_left()
         self.turns = 0
         self.t_start = time.monotonic()
@@ -1193,9 +1209,11 @@ class EngineeringAgent:
                     for k in (
                         "multimodal",
                         "image_url",
+                        "image",
                         "vision",
                         "content safety",
                         "safety screening",
+                        "rejected",
                         "context",
                         "token",
                         "too long",
@@ -1210,6 +1228,34 @@ class EngineeringAgent:
                     if ("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api):
                         self.use_responses_api = True
                         continue
+                    img_lim = _parse_image_limit_from_error(msg)
+                    is_img_count_err = img_lim is not None or (
+                        "image" in msg
+                        and any(k in msg for k in ("at most", "too many", "limit", "exceed", "more than"))
+                    )
+                    if is_img_count_err:
+                        live_now = sum(
+                            1
+                            for m in messages
+                            if isinstance(m.get("content"), list)
+                            for p in m["content"]
+                            if isinstance(p, dict) and p.get("type") == "image_url"
+                        )
+                        if live_now > 1:
+                            new_cap = min(img_lim, live_now - 1) if img_lim else max(1, live_now // 2)
+                            new_cap = max(1, new_cap)
+                            keep_imgs = min(new_cap, max(1, new_cap // 2))
+                            if prune_old_images(messages, max_images=keep_imgs) > 0:
+                                self.provider_image_cap = (
+                                    new_cap
+                                    if self.provider_image_cap is None
+                                    else min(self.provider_image_cap, new_cap)
+                                )
+                                self.cfg.max_images = min(self.cfg.max_images, keep_imgs)
+                                await self.session.log(
+                                    f"Pruned old images after endpoint limit ({img_lim or '?'}); keeping {keep_imgs} (cap={new_cap})"
+                                )
+                                continue
                     is_img_or_safety = any(
                         k in msg
                         for k in ("image_url", "image", "multimodal", "vision", "content safety", "safety screening", "rejected")
@@ -1597,7 +1643,7 @@ class EngineeringAgent:
         *,
         hysteresis_cap: int | None = None,
     ) -> None:
-        """Append attached images and batch-prune with 3x hysteresis to preserve server KV prefix caching."""
+        """Append attached images and batch-prune within provider image caps while preserving KV prefix cache."""
         content_arr: list[dict[str, Any]] = []
         for im in pending_imgs:
             content_arr.append({"type": "text", "text": im.label})
@@ -1611,9 +1657,12 @@ class EngineeringAgent:
                 for p in m["content"]
                 if isinstance(p, dict) and p.get("type") == "image_url"
             )
-            limit = hysteresis_cap if hysteresis_cap is not None else max(9, self.cfg.max_images * 3)
+            default_cap = 6 if self.cfg.max_images <= 3 else max(6, self.cfg.max_images * 2)
+            hard_cap = self.provider_image_cap if self.provider_image_cap is not None else default_cap
+            wanted = hysteresis_cap if hysteresis_cap is not None else (self.cfg.max_images * 2)
+            limit = min(hard_cap, max(self.cfg.max_images, wanted))
             if live_imgs > limit:
-                prune_old_images(target_msgs, max_images=self.cfg.max_images)
+                prune_old_images(target_msgs, max_images=min(self.cfg.max_images, limit))
         else:
             prune_old_images(target_msgs, max_images=0)
 
@@ -1715,7 +1764,7 @@ class EngineeringAgent:
                 self._append_images_hysteresis(
                     pe_msgs,
                     pending_imgs,
-                    hysteresis_cap=max(14, self.cfg.max_images * 4),
+                    hysteresis_cap=min(6, max(4, self.cfg.max_images * 2)),
                 )
 
         # Force an explicit text-only verdict if tool budget exhausted mid-tool-loop.

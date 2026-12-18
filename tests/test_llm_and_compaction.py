@@ -520,6 +520,55 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(len(sleeps), 6)
             self.assertGreaterEqual(sleeps[0], 8.0)
 
+            # 5) Image-count cap hysteresis (<=6) + streamed per-prompt limit backoff keeps vision alive
+            from tools.vision import PendingImage
+
+            cap_agent = harness.EngineeringAgent(
+                sess,
+                harness.HarnessConfig(**{**cfg.__dict__, "model": "minimaxai/minimax-m3.1-flash", "max_images": 3}),
+                client=fake_client,
+            )
+            self.assertFalse(cap_agent.vision_runtime_disabled)
+            burst_imgs = [PendingImage(label=f"[img {i}]", mime="image/png", b64="AA==", width=10, height=10, raw_bytes=2) for i in range(9)]
+            cap_msgs: list[dict] = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+            cap_agent._append_images_hysteresis(cap_msgs, burst_imgs)
+            live_after_burst = sum(
+                1 for m in cap_msgs if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            self.assertLessEqual(live_after_burst, 6)
+            self.assertEqual(live_after_burst, 3)
+
+            img_cap_calls = {"n": 0}
+
+            async def _chat_img_cap(**kwargs):
+                img_cap_calls["n"] += 1
+                if img_cap_calls["n"] == 1:
+                    raise _FakeStreamAPIError("At most 8 image(s) may be provided in one prompt")
+
+                async def _ok_chunks():
+                    yield types.SimpleNamespace(
+                        usage=types.SimpleNamespace(prompt_tokens=15, completion_tokens=4),
+                        choices=[types.SimpleNamespace(finish_reason="stop", delta=types.SimpleNamespace(content="img_cap_ok", reasoning_content="", model_extra={}, tool_calls=[]))],
+                    )
+
+                return _ok_chunks()
+
+            cap_agent.use_responses_api = False
+            cap_agent.client = types.SimpleNamespace(
+                chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_img_cap)),
+                responses=types.SimpleNamespace(create=_resp_create),
+                close=lambda: orig_sleep(0),
+            )
+            many_msgs = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,AA=="}} for _ in range(5)]},
+            ]
+            rep_cap = await cap_agent.complete(many_msgs, tools=None, role_label="worker")
+            self.assertEqual(rep_cap.content, "img_cap_ok")
+            self.assertFalse(cap_agent.vision_runtime_disabled)
+            self.assertIsNotNone(cap_agent.provider_image_cap)
+            self.assertLessEqual(cap_agent.provider_image_cap, 4)
+
         asyncio.run(_run())
 
 
