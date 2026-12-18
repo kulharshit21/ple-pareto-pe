@@ -329,6 +329,40 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertTrue(stream_agent.vision_runtime_disabled)
             self.assertEqual(srep.content, "recovered")
 
+            # 422 content-safety image screening strips attached images & completes cleanly
+            calls_422 = {"n": 0}
+
+            async def _chat_422(**kwargs):
+                calls_422["n"] += 1
+                if calls_422["n"] == 1:
+                    raise _BadRequestError(422, "input rejected by content safety screening")
+
+                async def _ok_chunks():
+                    yield types.SimpleNamespace(
+                        usage=types.SimpleNamespace(prompt_tokens=12, completion_tokens=3),
+                        choices=[types.SimpleNamespace(finish_reason="stop", delta=types.SimpleNamespace(content="safe_ok", reasoning_content="", model_extra={}, tool_calls=[]))],
+                    )
+
+                return _ok_chunks()
+
+            safety_agent = harness.EngineeringAgent(
+                sess,
+                harness.HarnessConfig(**{**cfg.__dict__, "model": "qwen/qwen4-35b-a3b"}),
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_422)),
+                    responses=types.SimpleNamespace(create=_resp_create),
+                    close=lambda: asyncio.sleep(0),
+                ),
+            )
+            safety_agent.use_responses_api = False
+            s422_msgs = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "inspect"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+            ]
+            rep422 = await safety_agent.complete(s422_msgs, tools=None, role_label="worker")
+            self.assertTrue(safety_agent.vision_runtime_disabled)
+            self.assertEqual(rep422.content, "safe_ok")
+
             # Compact preserves ledger dump & honors exact last_real_tokens tracker
             long_msgs = list(msgs) + [
                 {"role": "assistant", "content": "turn1"},

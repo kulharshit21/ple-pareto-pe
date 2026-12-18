@@ -1162,6 +1162,7 @@ class EngineeringAgent:
         last_exc: Exception | None = None
         transient_retries = 0
         shrink_attempts = 0
+        sanitized_tool_text = False
         for _ in range(len(RETRY_WAITS) + 6):
             usable = self.usable_time_left()
             if usable is not None and usable <= 1.0 and role_label != "wrapup":
@@ -1192,6 +1193,8 @@ class EngineeringAgent:
                         "multimodal",
                         "image_url",
                         "vision",
+                        "content safety",
+                        "safety screening",
                         "context",
                         "token",
                         "too long",
@@ -1206,10 +1209,29 @@ class EngineeringAgent:
                     if ("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api):
                         self.use_responses_api = True
                         continue
-                    if any(k in msg for k in ("image_url", "image", "multimodal", "vision")) and strip_all_images(messages) > 0:
+                    is_img_or_safety = any(
+                        k in msg
+                        for k in ("image_url", "image", "multimodal", "vision", "content safety", "safety screening", "rejected")
+                    )
+                    if is_img_or_safety and strip_all_images(messages) > 0:
                         self.vision_runtime_disabled = True
-                        await self.session.log("Disabled vision images after endpoint 400 image rejection")
+                        await self.session.log(f"Disabled vision images after endpoint {status or 'stream'} rejection")
                         continue
+                    if status == 422 and not sanitized_tool_text:
+                        sanitized_tool_text = True
+                        changed_txt = False
+                        for m in messages[2:]:
+                            if m.get("role") == "tool" and isinstance(m.get("content"), str):
+                                cleaned = "".join(
+                                    ch if (ch in ("\n", "\t") or 32 <= ord(ch) < 127) else " "
+                                    for ch in m["content"]
+                                )
+                                if cleaned != m["content"]:
+                                    m["content"] = cleaned
+                                    changed_txt = True
+                        if changed_txt:
+                            await self.session.log("Sanitized non-ASCII tool outputs after endpoint 422 rejection")
+                            continue
                     if "cache_control" in msg and self.cache_runtime_enabled:
                         self.cache_runtime_enabled = False
                         continue
