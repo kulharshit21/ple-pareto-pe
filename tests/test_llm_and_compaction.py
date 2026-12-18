@@ -9,6 +9,8 @@ import types
 import unittest
 from pathlib import Path
 
+import httpx
+
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HARNESS_ROOT))
 
@@ -291,7 +293,7 @@ class TestLLMAndCompaction(unittest.TestCase):
                 if stream_calls["n"] == 1:
                     raise harness.openai.APIError(
                         "Received multimodal data but multimodal processing is not enabled",
-                        request=None,  # type: ignore[arg-type]
+                        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
                         body=None,
                     )
 
