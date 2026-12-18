@@ -9,8 +9,6 @@ import types
 import unittest
 from pathlib import Path
 
-import httpx
-
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HARNESS_ROOT))
 
@@ -42,6 +40,16 @@ class _BadRequestError(Exception):
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class _FakeStreamAPIError(harness.openai.APIError):
+    def __init__(self, message: str) -> None:
+        Exception.__init__(self, message)
+        self.message = message
+        self.body = None
+        self.code = None
+        self.param = None
+        self.type = None
 
 
 class TestLLMAndCompaction(unittest.TestCase):
@@ -291,10 +299,8 @@ class TestLLMAndCompaction(unittest.TestCase):
             async def _stream_ok(**kwargs):
                 stream_calls["n"] += 1
                 if stream_calls["n"] == 1:
-                    raise harness.openai.APIError(
+                    raise _FakeStreamAPIError(
                         "Received multimodal data but multimodal processing is not enabled",
-                        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
-                        body=None,
                     )
 
                 async def _ok_chunks():
