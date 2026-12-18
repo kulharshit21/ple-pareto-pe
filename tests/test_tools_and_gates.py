@@ -747,6 +747,15 @@ class TestToolsAndGates(unittest.TestCase):
                     await cap_agent.solve()
                     self.assertEqual(cap_agent.turns, 3)
                     self.assertTrue(cap_agent.turn_wrapup_warned)
+                    self.assertFalse(cap_agent.turn_final_warned)
+
+                    cap20_cfg = harness.HarnessConfig(**{**cfg.__dict__, "enable_manifest": False, "enable_sandbox": False, "max_worker_turns": 20})
+                    cap20_agent = _TwoTurnCapAgent(sess_cap, cap20_cfg, client=object())  # type: ignore[arg-type]
+                    await cap20_agent.solve()
+                    self.assertEqual(cap20_agent.turns, 20)
+                    self.assertTrue(cap20_agent.turn_final_warned)
+                    self.assertIn("IFC MEP connectivity gap", pe_gate._L1_CHECK_FILES_SCRIPT)
+                    self.assertIn("ApplicationDeveloper", pe_gate._L1_CHECK_FILES_SCRIPT)
 
                 # Test qwen3-8b context budget, 16k compact tool cap, + force=True emergency compaction
                 self.assertEqual(dict(harness.CONTEXT_LIMITS)["qwen3-8b"], 40_960)

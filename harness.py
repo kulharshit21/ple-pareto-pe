@@ -1014,6 +1014,7 @@ class EngineeringAgent:
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
         self.turn_wrapup_warned = False
+        self.turn_final_warned = False
         self.milestone_stage = 0
         self.vision_calls_by_path: dict[str, int] = {}
         self.bash_calls_done = 0
@@ -1842,6 +1843,19 @@ class EngineeringAgent:
                             f"({rem_turns} turn(s) remaining). Stop broad exploration immediately: pivot to "
                             "writing/saving EVERY required deliverable file on disk in the exact requested format, "
                             "verify all outputs, and finish cleanly so Layer 1 + PE audit can run."
+                        ),
+                    })
+                turn_final_at = max(1, int(self.cfg.max_worker_turns * 0.94))
+                if not self.turn_final_warned and self.cfg.max_worker_turns >= 20 and self.turns >= turn_final_at:
+                    self.turn_final_warned = True
+                    rem_turns = max(1, self.cfg.max_worker_turns - self.turns)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[FINAL TURN ALERT] Only {rem_turns} turn(s) remain before hard termination at "
+                            f"{self.cfg.max_worker_turns}! Stop refining scripts/narratives now, ensure all "
+                            "required deliverables (including submission.zip/IFC/DOCX/XLSX) are saved to disk, "
+                            "and immediately output your final summary without tool calls so grading succeeds."
                         ),
                     })
 

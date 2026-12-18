@@ -88,7 +88,7 @@ print(json.dumps({"diff_mode": False, "snap": snap}, separators=(",", ":")))
 """
 
 _L1_CHECK_FILES_SCRIPT = r"""
-import json, os, re, shutil, sys, tempfile, time, zipfile
+import json, math, os, re, shutil, sys, tempfile, time, zipfile
 from xml.etree import ElementTree as ET
 
 t0 = time.monotonic()
@@ -288,6 +288,8 @@ def _check_one(p, label):
                 tip = ""
                 if "IfcDotProduct" in first_msg or "IfcAxis2Placement3D" in first_msg:
                     tip = " (Tip: ensure Axis Z and RefDirection X in every IfcAxis2Placement3D are unit vectors perpendicular to each other: abs(dot(axis, ref)) <= 1e-6)"
+                elif "IfcApplication" in first_msg or "ApplicationDeveloper" in first_msg:
+                    tip = " (Tip: pass a valid IfcOrganization as ApplicationDeveloper in IfcApplication, e.g. IfcApplication(org, '1.0', 'App', 'APP'))"
                 issues.append(f"IFC EXPRESS schema validation failed ({len(stmts)} error(s)) in {label}; first: {first_msg}{tip}")
             else:
                 try:
@@ -400,6 +402,33 @@ def _check_one(p, label):
                             issues.append(
                                 f"IFC 3D clash check failed in {label}: {len(all_clashes)} intersection(s) against "
                                 f"racks/equipment/structure/other MEP trades (unit_m={unit_m}, struct_Z={s_z}m, mep_Z={m_z}m; sample: {all_clashes[:5]})"
+                            )
+                        eq_cands = [
+                            (sn, st, bbox)
+                            for sn, st, bbox in sb_strict
+                            if st in ("IfcEnergyConversionDevice", "IfcUnitaryEquipment", "IfcElectricDistributionBoard", "IfcFlowMovingDevice", "IfcFlowTerminal")
+                            or re.search(r"\b(crah|pdu|ups|swbd|switchboard|panel|chiller)\b", sn, re.I)
+                        ]
+                        unreached = []
+                        for en, _et, eb in eq_cands[:80]:
+                            best_d = 999.0
+                            for _mn, _mt, mbx in mb:
+                                dx = max(0.0, max(eb[0] - mbx[1], mbx[0] - eb[1]))
+                                dy = max(0.0, max(eb[2] - mbx[3], mbx[2] - eb[3]))
+                                dz = max(0.0, max(eb[4] - mbx[5], mbx[4] - eb[5]))
+                                dd = math.hypot(dx, dy, dz)
+                                if dd < best_d:
+                                    best_d = dd
+                                    if best_d <= 2.5:
+                                        break
+                            if best_d > 2.5:
+                                cx = round((eb[0] + eb[1]) / 2.0, 2)
+                                cy = round((eb[2] + eb[3]) / 2.0, 2)
+                                unreached.append(f"{en} (min_dist={best_d:.2f}m near [{cx},{cy}]m)")
+                        if unreached:
+                            issues.append(
+                                f"IFC MEP connectivity gap in {label}: {len(unreached)} consumer(s) >2.5m from any routed pipe/tray/busway "
+                                f"(sample: {unreached[:5]}). Route continuous feeders/drops <=2.5m to every equipment node AND the service entry coordinate!"
                             )
                 except Exception:
                     pass
