@@ -1,6 +1,6 @@
 # `my-ple-harness/tests`
 
-Offline unit and local WebSocket/SSE integration suite (`python -m unittest discover -s tests -v`, `17` tests, zero external dependencies beyond runtime requirements).
+Offline unit and local WebSocket/SSE integration suite (`python -m unittest discover -s tests -v`, `17` tests). Runtime deps stay pinned to `requirements.txt`; tests additionally use `pyyaml` and `openpyxl` to validate `submission.yaml` and synthesize `.xlsx` fixtures.
 
 ## Test Modules
 - `test_spec_and_secrets.py`: Required root files, `kit.spec.load()` parity (`submission.yaml`), minimal `requirements.txt`, lazy `PIL` startup import, LF line endings, zero symlinks, and zero leaked secret tokens.
