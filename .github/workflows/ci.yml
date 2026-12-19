@@ -43,6 +43,8 @@ jobs:
               if ".git" in p.parts or "__pycache__" in p.parts:
                   continue
               assert not p.is_symlink(), f"Symlink forbidden: {p}"
+              if "artifacts" in p.parts:
+                  continue
               if p.is_file() and p.suffix in (".py", ".yaml", ".yml", ".txt", ".md", ".json"):
                   assert b"\r\n" not in p.read_bytes(), f"CRLF line ending in {p}"
           print("HYGIENE_AND_SPEC_OK")

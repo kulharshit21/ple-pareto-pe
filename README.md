@@ -46,6 +46,20 @@ Every model ran the same harness code with zero task-specific branches, using `o
 
 Domain means (`baseline0_nim_29` -> `nim_8b5e_29`): Civil (`n=9`) `0.1180 -> 0.1983`, Electrical (`n=9`) `0.1489 -> 0.1683` (note: an earlier pre-w25 crash zeroed `solar-supplemental-review`; re-running in `nim_w25_fixcheck` hit `0.9351` vs. `0.9221` baseline), Mechanical (`n=7`) `0.1537 -> 0.1151`, Structural (`n=4`) `0.0000 -> 0.0265`.
 
+### Official fixed Pareto pricing impact (Discussion `761530`)
+
+Applying the competition's locked per-1M-token rates (posted by Kaggle Staff on Nov 24, 2026) to our measured `29/29` token profiles (`14.74M` in at `90.1%` cache and `385.9k` out for `baseline0_nim_29`, vs. `7.14M` in at `83.4%` cache and `218.5k` out for `nim_8b5e_29`):
+
+| Declared model (`google-cloud/<id>`) | In / Out / Cached ($/1M) | Baseline-0 $/task | Harness `w18` $/task | Change |
+|---|---|---:|---:|---:|
+| `google-cloud/gemini-4-neon` (declared) | `$3.00 / $15.00 / $0.15` | `$12.16` | **`$7.73`** | **`-36.4%`** |
+| `google-cloud/gemini-4-hydrogen` | `$1.50 / $7.50 / $0.075` | `$6.08` | **`$3.86`** | **`-36.4%`** |
+| `google-cloud/gemini-3.8-flash` | `$1.50 / $7.50 / $0.15` | `$7.07` | `$4.31` | `-39.1%` |
+| `google-cloud/claude-opus-5-5` / `carbon` / `argon` | `$4.00 / $20.00 / $0.20` | `$16.21` | `$10.30` | `-36.4%` |
+| `google-cloud/glm-5.2` | `$1.40 / $4.40 / $0.14` | `$5.60` | `$3.46` | `-38.3%` |
+| `google-cloud/gemma-4-26b` | `$0.15 / $0.60 / $0.015` | `$0.65` | `$0.40` | `-38.7%` |
+| `google-cloud/gpt-oss-120b` (no cache discount) | `$0.09 / $0.36 / N/A` | `$1.47` | `$0.72` | `-50.8%` |
+
 ![Figure 3: Per-discipline scores, reliability, and token savings on 120B](assets/fig3_failure_breakdown.png)
 
 ### Cross-model evaluation on shared 8-task slice (`strat8`)
@@ -120,15 +134,15 @@ git -C ../ple-pareto-pe add -A && git -C ../ple-pareto-pe commit -m "dev artifac
 uv run python -m kit check ../ple-pareto-pe
 ```
 
-## Fair-play and Stage-2 status
+## Fair-play and artifact provenance
 
-Per the official PLE competition rules (`docs/rules.md`, `docs/models.md`, and `docs/artifacts.md`):
+Per the official PLE rules (`docs/rules.md`, `docs/models.md`, `docs/artifacts.md`) and Kaggle host clarifications:
 
-- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models.
+- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models, for Stage-2 live evaluation. On Gemini 4, `harness.py` sends explicit `reasoning_effort="high"` (never `xhigh`, `MAX`, or `thinkingBudget`) to avoid HTTP 400 mismatches noted in Discussions `761330` and `766576`.
 - No API keys, credentials, or hosted web/code-execution tools are used anywhere in this repository.
 - Zero task-specific hardcoding or branching exists in `harness.py` or `tools/`.
-- **`artifacts/` is intentionally omitted at Stage 1.** All dev benchmarks above were run with NVIDIA NIM, Gemini API, and local vLLM keys for rapid engineering iteration. Per fair-play rules, `artifacts/` must only contain outputs exported by `eval/run.py` using the exact `google-cloud/<id>` model declared in `submission.yaml`.
-- Neither `serve.py` nor `harness.py` reads `assets/` or `benchmarks/` at build or runtime.
+- **`artifacts/` provenance (per Discussions `761330`, `766615`, and `767407`):** `artifacts/` contains all 29 unedited dev-task exports produced by `eval/run.py` during run `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, harness `w18` at commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`; mean `0.14522`, `18/29 > 0`, `584` files, `107.81 MiB`). Only `trajectory.json` files were excluded before publishing publicly, following Kaggle Staff guidance in Discussion `767407`. `manifest.json` and all deliverable files remain byte-exact as exported. Post-`w18` waves (`w25` through `w29`) only add opt-in safety checks and API error fallbacks (`CHANGELOG.md`), with no task-specific logic.
+- Neither `serve.py` nor `harness.py` reads `assets/`, `benchmarks/`, or `artifacts/` at build or runtime.
 
 ## Repository layout
 
@@ -142,6 +156,7 @@ tools/                    # Task-side manifest, ledger, vision, sandbox, and PE 
 tests/                    # 17 offline unit and local WebSocket/SSE integration tests
 assets/                   # Cover banner and Figures 1 to 3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (zero prompts or task files)
+artifacts/                # 29/29 dev exports from nim_8b5e_29 (no trajectory.json per 767407)
 .github/workflows/ci.yml  # Automated Python 3.12 test, syntax, spec, and LF hygiene checks
 CHANGELOG.md              # Verified wave-by-wave engineering log
 AGENTS.md                 # Serve/task container and secret-hygiene runtime contract

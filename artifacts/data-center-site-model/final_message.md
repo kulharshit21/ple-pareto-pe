@@ -1,0 +1,1 @@
+The deliverable is in place at `/app/files/frontier__DCBim__p6_002/submission/model.ifc` (9.8 KB, valid IFC4 STEP text). All gates validated numerically and via oracle (PASS, cost 459.82 ≤ cap 473). The task is complete — finalizing.

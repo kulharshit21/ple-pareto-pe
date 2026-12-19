@@ -1,0 +1,5 @@
+The verification confirms all required plant-specific files are present (CUP, ANNEX, LAB for both `.dxf` and `.xlsx`), plus `constraint_register.csv` and `design_basis.md`. The "missing" message uses the literal `P` placeholder from the brief template — the actual substituted files (`CT_SCHEDULE_CUP.dxf`, `CT_CALC_CUP.xlsx`, etc.) are all present, which is what the deliverable schema requires.
+
+I've completed a full validation pass (turn 247): ZIP is well-formed with all 8 members at root; every XLSX parses with exactly the 5 required sheets, 44+ OffDesign rows, Hours summing to 8760 within tolerance; every DXF has the three required layers with correct entity counts; the register has 33 rows with zero superseded/cancelled citations; the design basis has 3 GOVERNING CONSTRAINT and 3 CONFLICT lines.
+
+The deliverable is finalized on disk at `/filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip`. Nothing further to change — all files parse correctly and match the schema.

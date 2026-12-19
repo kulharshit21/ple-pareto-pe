@@ -87,7 +87,7 @@ class TestSpecAndSecrets(unittest.TestCase):
                     if m and path.name == "test_spec_and_secrets.py":
                         continue
                     self.assertIsNone(m, f"Secret-like match {m} in {path}")
-                if path.suffix in (".py", ".yaml", ".yml", ".txt"):
+                if path.suffix in (".py", ".yaml", ".yml", ".txt") and "artifacts" not in path.relative_to(HARNESS_ROOT).parts:
                     raw = path.read_bytes()
                     self.assertNotIn(b"\r\n", raw, f"CRLF detected in {path}")
 

@@ -1,0 +1,1 @@
+I now understand both bugs fully. Let me fix them systematically. First, let me read the key sections of final_solve.py that need modification:

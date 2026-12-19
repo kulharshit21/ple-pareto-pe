@@ -1,0 +1,1 @@
+The design runs and is safe. Now let me verify the schedule template column structure and check angular distortion, then fix design_basis costs.

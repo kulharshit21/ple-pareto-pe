@@ -1,0 +1,1 @@
+All feeder sizes verified (LE1 needs raceway upsize to 1.5in EMT — a finding). Now let me read short-circuit, step-load, generator, and utility data.

@@ -1,0 +1,1 @@
+Let me read the governing design criteria clauses (5 snow, 7 seismic, 8 combinations, 9 diaphragm) to pin down the exact requirements:

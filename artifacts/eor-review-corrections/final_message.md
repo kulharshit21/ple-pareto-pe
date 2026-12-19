@@ -1,0 +1,1 @@
+Good, §12-3.3.4 is confirmed. Now let me verify the revision layers in both the R6.2 CAD standard and the graphics standard.
