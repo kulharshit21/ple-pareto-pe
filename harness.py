@@ -1204,6 +1204,17 @@ class EngineeringAgent:
                 last_exc = exc
                 status, msg = _error_status_and_msg(exc)
                 # Reactive 400 / streamed APIError recovery (`remedy()`)
+                is_safety_5xx_persist = (
+                    status in (500, 502, 503)
+                    and transient_retries >= 1
+                    and any(k in msg for k in ("content safety", "safety screening"))
+                )
+                if is_safety_5xx_persist and strip_all_images(messages) > 0:
+                    self.vision_runtime_disabled = True
+                    await self.session.log(
+                        f"Disabled vision images after persistent endpoint {status} safety screening outage"
+                    )
+                    continue
                 is_remediable_stream_err = status is None and isinstance(exc, openai.APIError) and any(
                     k in msg
                     for k in (

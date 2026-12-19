@@ -569,6 +569,45 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertIsNotNone(cap_agent.provider_image_cap)
             self.assertLessEqual(cap_agent.provider_image_cap, 4)
 
+            # 6) Persistent 503 safety-screening outage falls back cleanly to text-only mode
+            calls_503 = {"n": 0}
+
+            async def _chat_503_safety(**kwargs):
+                calls_503["n"] += 1
+                if calls_503["n"] <= 2:
+                    raise _BadRequestError(503, "content safety screening is temporarily unavailable")
+
+                async def _ok_chunks():
+                    yield types.SimpleNamespace(
+                        usage=types.SimpleNamespace(prompt_tokens=14, completion_tokens=3),
+                        choices=[types.SimpleNamespace(finish_reason="stop", delta=types.SimpleNamespace(content="text_fallback_ok", reasoning_content="", model_extra={}, tool_calls=[]))],
+                    )
+
+                return _ok_chunks()
+
+            s503_agent = harness.EngineeringAgent(
+                sess,
+                harness.HarnessConfig(**{**cfg.__dict__, "model": "minimaxai/minimax-m3.1-flash", "max_images": 3}),
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_503_safety)),
+                    responses=types.SimpleNamespace(create=_resp_create),
+                    close=lambda: orig_sleep(0),
+                ),
+            )
+            s503_agent.use_responses_api = False
+            s503_msgs = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+            ]
+            asyncio.sleep = _fake_sleep  # type: ignore[assignment]
+            try:
+                rep_503 = await s503_agent.complete(s503_msgs, tools=None, role_label="worker")
+            finally:
+                asyncio.sleep = orig_sleep
+            self.assertEqual(rep_503.content, "text_fallback_ok")
+            self.assertTrue(s503_agent.vision_runtime_disabled)
+            self.assertEqual(calls_503["n"], 3)
+
         asyncio.run(_run())
 
 
