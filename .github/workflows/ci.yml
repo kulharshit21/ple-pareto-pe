@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned runtime dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Syntax check
+        run: python -m py_compile serve.py harness.py taskbridge.py tools/*.py tests/*.py
+
+      - name: Run offline unit and WebSocket/SSE protocol tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify submission.yaml and file hygiene
+        run: |
+          pip install pyyaml
+          python - <<'PY'
+          import pathlib, yaml
+          root = pathlib.Path(".")
+          data = yaml.safe_load((root / "submission.yaml").read_text(encoding="utf-8"))
+          assert data["name"] == "ple-pareto-pe", f"Unexpected name: {data['name']}"
+          assert str(data["model_api"]).startswith("google-cloud/"), "model_api must be google-cloud/<id>"
+          for p in root.rglob("*"):
+              if ".git" in p.parts or "__pycache__" in p.parts:
+                  continue
+              assert not p.is_symlink(), f"Symlink forbidden: {p}"
+              if p.is_file() and p.suffix in (".py", ".yaml", ".yml", ".txt", ".md", ".json"):
+                  assert b"\r\n" not in p.read_bytes(), f"CRLF line ending in {p}"
+          print("HYGIENE_AND_SPEC_OK")
+          PY
