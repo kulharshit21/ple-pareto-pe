@@ -519,8 +519,11 @@ def build_chat_kwargs(
     elif kind == "gemini":
         mt = min(max_tokens_cap or 65_536, 65_536)
         kwargs["max_completion_tokens" if not use_legacy_max_tokens else "max_tokens"] = mt
-        # Gemini 4 peaks at reasoning_effort="high" (never MAX or thinkingBudget)
-        if effort_override != "NONE":
+        # Host confirmed (Dec 23, 2026) Stage 2 defaults Gemini 4 Neon/Hydrogen to xhigh when omitted.
+        # Omit reasoning_effort on DEFAULT for gemini-4 (never send MAX or thinkingBudget); honor explicit overrides.
+        if effort_override == "DEFAULT" and "gemini-4" in model.lower():
+            pass
+        elif effort_override != "NONE":
             eff = "high" if effort_override in ("DEFAULT", "max") else effort_override
             if eff in ("low", "medium", "high"):
                 kwargs["reasoning_effort"] = eff
@@ -1026,6 +1029,9 @@ class EngineeringAgent:
         self.total_budget_sec = session.time_left()
         self.turns = 0
         self.t_start = time.monotonic()
+        self.max_total_tokens = _env_int("PLE_MAX_TOTAL_TOKENS", 94_000_000, lo=1_000)
+        self.cum_total_tokens = 0
+        self.tok_budget_warned = False
         self.last_real_tokens = 0
         self.last_real_msg_idx = 0
         self.wrapup_warned = False
@@ -1191,6 +1197,7 @@ class EngineeringAgent:
                 else:
                     reply = await self._stream_chat_once(messages, tools, update_final=update_final)
 
+                self.cum_total_tokens += max(0, reply.input_tokens) + max(0, reply.output_tokens)
                 await self.session.usage(
                     self.cfg.model,
                     input_tokens=reply.input_tokens,
@@ -1938,6 +1945,21 @@ class EngineeringAgent:
                             f"[TIME BUDGET WARNING] Only ~{int(usable)}s remain before wrap-up margin. "
                             "Finalize, write/package all required deliverable files to disk immediately, "
                             "run quick sanity checks, and conclude."
+                        ),
+                    })
+
+                if self.cum_total_tokens >= self.max_total_tokens:
+                    end_reason = "token_budget"
+                    break
+                if not self.tok_budget_warned and self.cum_total_tokens >= int(self.max_total_tokens * 0.85):
+                    self.tok_budget_warned = True
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[TOKEN BUDGET WARNING] Combined usage reached {self.cum_total_tokens / 1e6:.1f}M "
+                            f"of the {self.max_total_tokens / 1e6:.0f}M soft ceiling (hard Stage 2 cap is 100M). "
+                            "Stop broad exploration now, save/package all required deliverables to disk, run "
+                            "quick verification checks, and conclude."
                         ),
                     })
 

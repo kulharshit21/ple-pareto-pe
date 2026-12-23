@@ -112,7 +112,7 @@ Full chronological history is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Quick start
 
-Run the 17 offline unit and WebSocket/SSE integration tests (no Docker or API keys needed):
+Run the 18 offline unit and WebSocket/SSE integration tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
@@ -138,10 +138,10 @@ uv run python -m kit check ../ple-pareto-pe
 
 Per the official PLE rules (`docs/rules.md`, `docs/models.md`, `docs/artifacts.md`) and Kaggle host clarifications:
 
-- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models, for Stage-2 live evaluation. On Gemini 4, `harness.py` sends explicit `reasoning_effort="high"` (never `xhigh`, `MAX`, or `thinkingBudget`) to avoid HTTP 400 mismatches noted in Discussions `761330` and `766576`.
+- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models, for Stage-2 live evaluation. On `gemini-4` models, `harness.py` omits `reasoning_effort` on `DEFAULT` so the Stage-2 gateway runs its confirmed native `xhigh` default automatically (never sending `MAX` or `thinkingBudget`), and enforces a `94M` combined-token wrap-up guard (`PLE_MAX_TOTAL_TOKENS=94000000`) beneath the `100M` per-task cap (in our 29-task runs, `baseline0_nim_29` peaked at `77.85M` while `nim_8b5e_29` peaked at `15.38M`).
 - No API keys, credentials, or hosted web/code-execution tools are used anywhere in this repository.
 - Zero task-specific hardcoding or branching exists in `harness.py` or `tools/`.
-- **`artifacts/` provenance (per Discussions `761330`, `766615`, and `767407`):** `artifacts/` contains all 29 unedited dev-task exports produced by `eval/run.py` during run `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, harness `w18` at commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`; mean `0.14522`, `18/29 > 0`, `584` files, `107.81 MiB`). Only `trajectory.json` files were excluded before publishing publicly, following Kaggle Staff guidance in Discussion `767407`. `manifest.json` and all deliverable files remain byte-exact as exported. Post-`w18` waves (`w25` through `w29`) only add opt-in safety checks and API error fallbacks (`CHANGELOG.md`), with no task-specific logic.
+- **`artifacts/` provenance (explicitly confirmed by Kaggle Staff on Dec 23, 2026; Discussions `761330`, `766615`, `767407#3573722`):** `artifacts/` contains all 29 unedited dev-task exports produced by `eval/run.py` during run `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, harness `w18` at commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`; mean `0.14522`, `18/29 > 0`, `584` files, `107.81 MiB`). `trajectory.json` files were cleanly removed (confirmed optional either way). `manifest.json` and all deliverable files remain byte-exact as exported. Post-`w18` waves (`w25` through `w30`) only add general safety checks, API error fallbacks, `gemini-4` default `xhigh` handling, and the `94M` token guard (`CHANGELOG.md`), with no task-specific logic.
 - Neither `serve.py` nor `harness.py` reads `assets/`, `benchmarks/`, or `artifacts/` at build or runtime.
 
 ## Repository layout
@@ -153,7 +153,7 @@ harness.py                # EngineeringAgent loop, streaming API recovery, compa
 taskbridge.py             # Official protocol bridge copied verbatim from google-research/ple
 requirements.txt          # Pinned minimal deps: openai, websockets, pillow, certifi
 tools/                    # Task-side manifest, ledger, vision, sandbox, and PE gate modules
-tests/                    # 17 offline unit and local WebSocket/SSE integration tests
+tests/                    # 18 offline unit and local WebSocket/SSE integration tests
 assets/                   # Cover banner and Figures 1 to 3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (zero prompts or task files)
 artifacts/                # 29/29 dev exports from nim_8b5e_29 (no trajectory.json per 767407)

@@ -56,12 +56,19 @@ class TestLLMAndCompaction(unittest.TestCase):
     def test_model_parameter_constraints(self) -> None:
         msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
 
-        # Gemini 4: max effort coerced to 'high', <= 65536 tokens, never thinkingBudget
-        g_kw = harness.build_chat_kwargs("google-cloud/gemini-4-argon", msgs, None, enable_cache=True)
-        self.assertEqual(g_kw["reasoning_effort"], "high")
+        # Gemini 4: omit reasoning_effort on DEFAULT so Stage 2 runs native xhigh (no HTTP 400 risk);
+        # honor explicit overrides ('medium'/'high'), <= 65536 tokens, never thinkingBudget.
+        g_kw = harness.build_chat_kwargs("google-cloud/gemini-4-neon", msgs, None, enable_cache=True)
+        self.assertNotIn("reasoning_effort", g_kw)
         self.assertEqual(g_kw["max_completion_tokens"], 65536)
         self.assertNotIn("thinkingBudget", g_kw)
         self.assertNotIn("temperature", g_kw)
+        g_ovr = harness.build_chat_kwargs(
+            "google-cloud/gemini-4-hydrogen", msgs, None, enable_cache=True, effort_override="medium"
+        )
+        self.assertEqual(g_ovr["reasoning_effort"], "medium")
+        g3_kw = harness.build_chat_kwargs("google-cloud/gemini-3.8-flash", msgs, None, enable_cache=True)
+        self.assertEqual(g3_kw["reasoning_effort"], "high")
 
         # Claude Opus 5.5: max_tokens=32000, no temperature/top_p/top_k/budget_tokens, cache breakpoints set
         c_kw = harness.build_chat_kwargs(
@@ -607,6 +614,86 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertEqual(rep_503.content, "text_fallback_ok")
             self.assertTrue(s503_agent.vision_runtime_disabled)
             self.assertEqual(calls_503["n"], 3)
+
+        asyncio.run(_run())
+
+
+    def test_token_budget_accumulation_and_stop(self) -> None:
+        async def _run() -> None:
+            sess = _FakeSession()
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://localhost",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=False,
+                enable_vision=False,
+                enable_sandbox=False,
+                enable_pe_mode="0",
+                enable_cache=True,
+                enable_obs_mask=False,
+                max_pe_reviews=0,
+                max_l1_retries=0,
+                max_worker_turns=10,
+                pe_max_turns=1,
+                tool_result_chars=1000,
+                keep_recent_results=2,
+                max_images=2,
+                finish_margin_sec=10,
+                pe_cutoff_sec=10,
+            )
+            calls = {"n": 0}
+
+            async def _chat_tok(**kwargs):
+                calls["n"] += 1
+
+                async def _chunks():
+                    yield types.SimpleNamespace(
+                        usage=types.SimpleNamespace(prompt_tokens=600, completion_tokens=100),
+                        choices=[
+                            types.SimpleNamespace(
+                                finish_reason="tool_calls",
+                                delta=types.SimpleNamespace(
+                                    content="",
+                                    reasoning_content="",
+                                    model_extra={},
+                                    tool_calls=[
+                                        types.SimpleNamespace(
+                                            index=0,
+                                            id=f"tc_{calls['n']}",
+                                            model_extra={},
+                                            function=types.SimpleNamespace(
+                                                name="bash",
+                                                arguments='{"command":"echo ok"}',
+                                                model_extra={},
+                                            ),
+                                        )
+                                    ],
+                                ),
+                            )
+                        ],
+                    )
+
+                return _chunks()
+
+            ag = harness.EngineeringAgent(
+                sess,
+                cfg,
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_tok)),
+                    responses=types.SimpleNamespace(create=_chat_tok),
+                    close=lambda: asyncio.sleep(0),
+                ),
+            )
+            ag.max_total_tokens = 1500
+            msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+            await ag.complete(msgs, tools=None, role_label="worker")
+            self.assertEqual(ag.cum_total_tokens, 700)
+            await ag.complete(msgs, tools=None, role_label="worker")
+            self.assertEqual(ag.cum_total_tokens, 1400)
+            self.assertGreaterEqual(ag.cum_total_tokens, int(ag.max_total_tokens * 0.85))
+            await ag.complete(msgs, tools=None, role_label="worker")
+            self.assertGreaterEqual(ag.cum_total_tokens, ag.max_total_tokens)
 
         asyncio.run(_run())
 

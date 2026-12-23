@@ -2,6 +2,11 @@
 
 Short record of verified harness changes from the initial prototype through Wave 29. Only entries backed by offline tests or Harbor dev runs are listed.
 
+## Wave 30 (Stage-2 host confirmation)
+- Following Kaggle Staff confirmation (Dec 23, 2026) that Stage 2 defaults `gemini-4-neon` and `gemini-4-hydrogen` to `xhigh` automatically, updated `build_chat_kwargs()` in `harness.py` to omit `reasoning_effort` when `effort_override == "DEFAULT"` on `gemini-4` models (while keeping explicit overrides like `"medium"` after repeated length cutoffs and keeping `gemini-3` at `"high"`).
+- Following confirmation of the 100M total token cap per task (input + output combined) plus 6-hour wall-clock limit, added `PLE_MAX_TOTAL_TOKENS=94000000` tracking across worker, compaction, and reviewer calls (85% save warning, 100% clean `token_budget` wrap-up with zero-byte restore). On our 29-task runs, `baseline0_nim_29` peaked at 77.85M tokens while `nim_8b5e_29` peaked at 15.38M (6.5x below the cap).
+- Added `test_token_budget_accumulation_and_stop` and updated `test_model_parameter_constraints` (18/18 tests).
+
 ## Wave 29 (`5a5fb1f`)
 - Added persistent HTTP 500/502/503 content-safety fallback in `harness.py`: after one transient retry on `"content safety"` / `"safety screening"` errors, strips live images and continues in text mode (`vision_runtime_disabled=True`) instead of aborting the task.
 - Verified on `nim_w29_qwen4_35b_strat8` (7/8 tasks before NIM per-model 429 limit): 0 image/422/503 crashes, 47 `obs_mask` events, 0 compactions, `landscape-sheet-revision` 0.8961 (up from 0.7792 in Wave 25), and 0 EXPRESS errors with 6 clashes each on both `data-hall` tasks.
