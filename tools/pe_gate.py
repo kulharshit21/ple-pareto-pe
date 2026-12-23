@@ -237,10 +237,21 @@ def _check_one(p, label):
                     if tmp_ifc and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
                         _check_one(tmp_ifc, f"{label} -> model.ifc")
                     else:
-                        issues.append(
-                            f"Deliverable script {label} exited 0 without writing an IFC to sys.argv[1] ({tmp_ifc}); "
-                            "write output IFC to sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'."
-                        )
+                        cwd_now = os.path.dirname(p) or "/app"
+                        found_ifc = []
+                        for root_chk in (cwd_now, os.path.dirname(cwd_now)):
+                            if root_chk and os.path.isdir(root_chk):
+                                for fn in os.listdir(root_chk):
+                                    fp = os.path.join(root_chk, fn)
+                                    if fn.lower().endswith(".ifc") and os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                                        found_ifc.append(fp)
+                        if found_ifc:
+                            for fp in found_ifc[:2]:
+                                _check_one(fp, f"{label} -> {os.path.basename(fp)}")
+                        else:
+                            issues.append(
+                                f"Deliverable script {label} exited 0 without writing an IFC to sys.argv[1] or sibling output folder."
+                            )
             except subprocess.TimeoutExpired:
                 pass
             except Exception as exc:
@@ -576,9 +587,9 @@ PE_SYSTEM_PROMPT = (
     "fabricated or unverified file/run-ID citations (distinguish "
     "results-output CSVs on disk vs absent governing validation/QA run records and require explicit disclosure), "
     "off-by-one/row-vs-step index errors (e.g., 1-based row N vs 0-based time t=N-1), sign/unit flips, checklist "
-    "item CLOSED/OPEN/HELD contradictions, incomplete shared vs local causal mechanisms (do not pin field-wide "
-    "lag solely on a local bridge; name specific governing BC/radiative/bulk physics), missing explicit "
-    "prior-rating unaffected vs downstream-phase restriction statements, empty placeholders, stale revisions, "
+    "item CLOSED/OPEN/HELD contradictions, incomplete shared vs local causal mechanisms (distinguish "
+    "governing boundary/bulk physics from local features), missing statements on which prior ratings remain "
+    "unaffected vs which downstream phases are restricted, empty placeholders, stale revisions, "
     "skipped PDFs/criteria, or unaddressed safety/code hard constraints.\n"
     "- Respond starting with `PASS` on the first line ONLY if all requirements and constraints verify cleanly. "
     "Otherwise start with `FAIL:` followed by a concise numbered list of concrete, actionable discrepancies to fix."

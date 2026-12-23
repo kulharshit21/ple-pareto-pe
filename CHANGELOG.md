@@ -2,6 +2,15 @@
 
 Short record of verified harness changes from the initial prototype through Wave 29. Only entries backed by offline tests or Harbor dev runs are listed.
 
+## Wave 31 (Pre-submit red-team fixes)
+- Raised httpx read timeout from `300s` to `1200s` and clamped `_stream_chat_once()` with `asyncio.wait_for()` so silent `gemini-4-neon` `xhigh` thinking turns are not killed prematurely (`docs/models.md`).
+- Rejected/retried SSE streams that end without `finish_reason`, restoring `session.final_message` so partial turns are never passed to Layer 1 or appended to history.
+- Hardened numeric tool-argument parsing (`exec_timeout`, `read_file`, `view_image`, `view_pdf`) against non-numeric strings (`"300s"`, `""`).
+- Enforced `PLE_MAX_TOTAL_TOKENS` (`94M`) inside Layer 2 PE review (before entry, each PE turn, and before the forced verdict).
+- Blocked `use_responses_api` fallback on `gemini` and `claude` models, removed synthetic `extra_fields` injection on tool calls, prevented duplicate streamed function-name concatenation (`"bashbash"`), added `reasoning_content` strip fallback in `remedy()`, and merged consecutive `user` messages before API calls.
+- Removed forbidden `bash` mention from the PE rejection prompt, softened L1 IFC script checking to validate sibling `.ifc` files instead of strictly requiring `sys.argv[1]`, and generalized prompt wording (`row N` / boundary physics).
+- Added `test_wave31_finish_reason_safe_args_merge_and_gemini_no_responses` (`19/19` tests).
+
 ## Wave 30 (Stage-2 host confirmation)
 - Following Kaggle Staff confirmation (Dec 23, 2026) that Stage 2 defaults `gemini-4-neon` and `gemini-4-hydrogen` to `xhigh` automatically, updated `build_chat_kwargs()` in `harness.py` to omit `reasoning_effort` when `effort_override == "DEFAULT"` on `gemini-4` models (while keeping explicit overrides like `"medium"` after repeated length cutoffs and keeping `gemini-3` at `"high"`).
 - Following confirmation of the 100M total token cap per task (input + output combined) plus 6-hour wall-clock limit, added `PLE_MAX_TOTAL_TOKENS=94000000` tracking across worker, compaction, and reviewer calls (85% save warning, 100% clean `token_budget` wrap-up with zero-byte restore). On our 29-task runs, `baseline0_nim_29` peaked at 77.85M tokens while `nim_8b5e_29` peaked at 15.38M (6.5x below the cap).

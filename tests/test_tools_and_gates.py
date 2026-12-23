@@ -679,7 +679,7 @@ class TestToolsAndGates(unittest.TestCase):
                     sol_ignore.write_text("# uses model.ifc\nopen('model.ifc','w').write('x')\n", encoding="utf-8")
                     ok_ig, issues_ig, _ = await pe_gate.run_layer1_audit(sess_ifc, {}, agent2.ledger)
                     self.assertFalse(ok_ig)
-                    self.assertIn("sys.argv[1]", "\n".join(issues_ig))
+                    self.assertIn("model.ifc", "\n".join(issues_ig))
 
                     sol_ignore.write_text(
                         "import sys\n"

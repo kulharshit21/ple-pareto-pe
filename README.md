@@ -22,11 +22,11 @@ Engineering project folders in PLE carry 6 to 207 files (IFC4 BIM models, multi-
 | Flag | Module | What runs where |
 |---|---|---|
 | `PLE_ENABLE_MANIFEST` | [`tools/manifest.py`](tools/manifest.py) | Pure-stdlib scan scoped strictly to `os.getcwd()` (10 to 25 ms, 0 tokens). Lists PDFs, sheet tabs, IFC entities, and saves a disk snapshot to avoid the 100 KB stdout cap. |
-| `PLE_ENABLE_LEDGER` | [`tools/ledger.py`](tools/ledger.py) | Stores verified numbers in `facts.json` with unit, source file, and code clause. |
+| `PLE_ENABLE_LEDGER` | [`tools/ledger.py`](tools/ledger.py) | In-memory `FactLedger` accessed via `manage_facts` (stores value, unit, source file, and code clause). |
 | `PLE_ENABLE_OBS_MASK` | [`tools/ledger.py`](tools/ledger.py) | Masks old bulky tool outputs into `obs://<id>` handles only once >= 8,000 chars can be freed together, with a 3-turn debug shield after errors and a +10,000-token cooldown to protect prefix caching. |
 | `PLE_ENABLE_VISION` | [`tools/vision.py`](tools/vision.py) | Renders and crops PDFs inside the task container (`<= 2048 px`, `<= 3.5 MiB` PNG). Caps live prompt images at 6 and batch-prunes down to 3 on overflow. |
 | `PLE_ENABLE_SANDBOX` | [`tools/sandbox.py`](tools/sandbox.py) | Stages `/tmp/_ple_runtime/eng_helpers.py` (SI math, isolated LibreOffice audit in `/tmp`, IFC topology BFS, `grep_workspace`) and extracts `.docx`/`.xlsx`/`.pptx` text via pure-stdlib XML. |
-| `PLE_ENABLE_PE_GATE` | [`tools/pe_gate.py`](tools/pe_gate.py) | Layer 1 runs deterministic checks on `.xlsx` recalculation errors, PDF headers, stripped `$` amounts, `ezdxf.audit()`, `ifcopenshell.validate(..., express_rules=True)`, 3D rack/MEP clashes, `> 2.5 m` equipment-to-MEP proximity, `.zip` flatness, and banned `eng_helpers` imports in deliverables. Layer 2 runs a fresh read-only reviewer over `facts.json`, live MCP state, and workspace files. |
+| `PLE_ENABLE_PE_GATE` | [`tools/pe_gate.py`](tools/pe_gate.py) | Layer 1 runs deterministic checks on `.xlsx` recalculation errors, PDF headers, stripped `$` amounts, `ezdxf.audit()`, `ifcopenshell.validate(..., express_rules=True)`, 3D rack/MEP clashes, `> 2.5 m` equipment-to-MEP proximity, `.zip` flatness, and banned `eng_helpers` imports in deliverables. Layer 2 runs a fresh read-only reviewer over the `manage_facts` ledger, live MCP state, and workspace files. |
 | `PLE_ENABLE_CACHE` | [`harness.py`](harness.py) | Keeps tool schemas sorted, applies Anthropic cache breakpoints on Claude models, weights stale reasoning text (`// 8`), and shares image hysteresis between worker and reviewer. |
 
 Full module contracts live in [`tools/README.md`](tools/README.md).
@@ -112,7 +112,7 @@ Full chronological history is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Quick start
 
-Run the 18 offline unit and WebSocket/SSE integration tests (no Docker or API keys needed):
+Run the 19 offline unit and WebSocket/SSE integration tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
@@ -138,10 +138,10 @@ uv run python -m kit check ../ple-pareto-pe
 
 Per the official PLE rules (`docs/rules.md`, `docs/models.md`, `docs/artifacts.md`) and Kaggle host clarifications:
 
-- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models, for Stage-2 live evaluation. On `gemini-4` models, `harness.py` omits `reasoning_effort` on `DEFAULT` so the Stage-2 gateway runs its confirmed native `xhigh` default automatically (never sending `MAX` or `thinkingBudget`), and enforces a `94M` combined-token wrap-up guard (`PLE_MAX_TOTAL_TOKENS=94000000`) beneath the `100M` per-task cap (in our 29-task runs, `baseline0_nim_29` peaked at `77.85M` while `nim_8b5e_29` peaked at `15.38M`).
+- `submission.yaml` declares `google-cloud/gemini-4-neon`, one of the eleven Google-sponsored `google-cloud/<id>` models, for Stage-2 live evaluation. On `gemini-4` models, `harness.py` omits `reasoning_effort` on `DEFAULT` so the Stage-2 gateway runs its confirmed native `xhigh` default automatically (never sending `MAX` or `thinkingBudget`), uses a `1200s` HTTP read timeout, retries incomplete SSE streams missing `finish_reason`, blocks Responses API fallback on Gemini/Claude, and enforces a `94M` combined-token wrap-up guard (`PLE_MAX_TOTAL_TOKENS=94000000`) across both Worker and Layer 2 PE review beneath the `100M` per-task cap (in our 29-task runs, `baseline0_nim_29` peaked at `77.85M` while `nim_8b5e_29` peaked at `15.38M`).
 - No API keys, credentials, or hosted web/code-execution tools are used anywhere in this repository.
 - Zero task-specific hardcoding or branching exists in `harness.py` or `tools/`.
-- **`artifacts/` provenance (explicitly confirmed by Kaggle Staff on Dec 23, 2026; Discussions `761330`, `766615`, `767407#3573722`):** `artifacts/` contains all 29 unedited dev-task exports produced by `eval/run.py` during run `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, harness `w18` at commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`; mean `0.14522`, `18/29 > 0`, `584` files, `107.81 MiB`). `trajectory.json` files were cleanly removed (confirmed optional either way). `manifest.json` and all deliverable files remain byte-exact as exported. Post-`w18` waves (`w25` through `w30`) only add general safety checks, API error fallbacks, `gemini-4` default `xhigh` handling, and the `94M` token guard (`CHANGELOG.md`), with no task-specific logic.
+- **`artifacts/` provenance (explicitly confirmed by Kaggle Staff on Dec 23, 2026; Discussions `761330`, `766615`, `767407#3573722`):** `artifacts/` contains all 29 unedited dev-task exports produced by `eval/run.py` during run `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, harness `w18` at commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`; mean `0.14522`, `18/29 > 0`, `584` files, `107.81 MiB`). `trajectory.json` files were cleanly removed (confirmed optional either way). `manifest.json` and all deliverable files remain byte-exact as exported. Post-`w18` waves (`w25` through `w31`) only add general safety checks, API error fallbacks, `gemini-4` default `xhigh` handling, `1200s` read timeout, `finish_reason` retry, and the `94M` token guard (`CHANGELOG.md`), with no task-specific logic.
 - Neither `serve.py` nor `harness.py` reads `assets/`, `benchmarks/`, or `artifacts/` at build or runtime.
 
 ## Repository layout
@@ -153,7 +153,7 @@ harness.py                # EngineeringAgent loop, streaming API recovery, compa
 taskbridge.py             # Official protocol bridge copied verbatim from google-research/ple
 requirements.txt          # Pinned minimal deps: openai, websockets, pillow, certifi
 tools/                    # Task-side manifest, ledger, vision, sandbox, and PE gate modules
-tests/                    # 18 offline unit and local WebSocket/SSE integration tests
+tests/                    # 19 offline unit and local WebSocket/SSE integration tests
 assets/                   # Cover banner and Figures 1 to 3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (zero prompts or task files)
 artifacts/                # 29/29 dev exports from nim_8b5e_29 (no trajectory.json per 767407)

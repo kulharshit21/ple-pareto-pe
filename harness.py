@@ -119,7 +119,7 @@ SYSTEM_PROMPT = (
     "constraints immediately via `manage_facts`.\n"
     "3. Perform ALL numerical calculations, code checks, unit conversions, and verification assertions inside "
     "Python via `bash` (never guess arithmetic or convert IP/SI units mentally). Verify 1-based Excel/CSV row "
-    "numbers vs 0-based time/step indices (e.g., row 177 when t=0 starts on row 2 equals t=176), exact threshold "
+    "numbers vs 0-based time/step indices (e.g., row N when t=0 starts on row 2 equals t=N-2; verify exact offset), exact threshold "
     "crossings, and exact checklist item closure/open/held status.\n"
     "4. Work iteratively toward concrete deliverables: generate/update required files cleanly once requirements "
     "are mapped (within your first ~50–60 turns on long tasks) via `write_file` scripts (never unquoted `bash` "
@@ -496,7 +496,21 @@ def build_chat_kwargs(
 ) -> dict[str, Any]:
     """Build Chat Completions kwargs respecting `ple/docs/models.md` constraints."""
     kind = model_kind(model)
-    msgs = mark_claude_cache(messages, enable_cache) if kind == "claude" else messages
+    merged: list[dict[str, Any]] = []
+    for m in messages:
+        if (
+            merged
+            and m.get("role") == "user"
+            and merged[-1].get("role") == "user"
+        ):
+            prev_c = merged[-1].get("content")
+            cur_c = m.get("content")
+            prev_parts = list(prev_c) if isinstance(prev_c, list) else ([{"type": "text", "text": str(prev_c)}] if prev_c else [])
+            cur_parts = list(cur_c) if isinstance(cur_c, list) else ([{"type": "text", "text": str(cur_c)}] if cur_c else [])
+            merged[-1] = {**merged[-1], "content": prev_parts + cur_parts}
+        else:
+            merged.append(m)
+    msgs = mark_claude_cache(merged, enable_cache) if kind == "claude" else merged
 
     kwargs: dict[str, Any] = {
         "model": model,
@@ -724,14 +738,14 @@ class _DeltaAccumulator:
                 entry["extra_content"] = tc_extra["extra_content"]
             if fn is not None:
                 if fn_name:
-                    entry["function"]["name"] += fn_name
+                    cur_fn = entry["function"]["name"]
+                    if not cur_fn:
+                        entry["function"]["name"] = fn_name
+                    elif cur_fn != fn_name:
+                        entry["function"]["name"] = cur_fn + fn_name
                 fn_args = getattr(fn, "arguments", None)
                 if fn_args:
                     entry["function"]["arguments"] += fn_args
-                fn_extra = getattr(fn, "model_extra", None) or {}
-                if isinstance(fn_extra, dict) and fn_extra:
-                    ef = entry["function"].setdefault("extra_fields", {})
-                    ef.update(fn_extra)
         return text_added
 
     def build(self) -> LLMReply:
@@ -994,7 +1008,7 @@ class EngineeringAgent:
             http_client = openai.DefaultAsyncHttpxClient(
                 trust_env=True,
                 verify=ssl_verify,
-                timeout=_httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0),
+                timeout=_httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0),
                 limits=_httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=300.0),
             )
             self.client = openai.AsyncOpenAI(
@@ -1061,8 +1075,11 @@ class EngineeringAgent:
             return None
         return max(0.0, rem - self._effective_margin())
 
-    def exec_timeout(self, requested: int | None = None) -> int:
-        req = int(requested or 120)
+    def exec_timeout(self, requested: Any = None) -> int:
+        try:
+            req = int(float(requested)) if requested not in (None, "") else 120
+        except (TypeError, ValueError):
+            req = 120
         capped = max(1, min(600, req))
         usable = self.usable_time_left()
         if usable is not None:
@@ -1105,14 +1122,31 @@ class EngineeringAgent:
             use_legacy_max_tokens=self.use_legacy_max_tokens,
         )
         acc = _DeltaAccumulator()
-        stream = await self.client.chat.completions.create(**kwargs)
-        async for chunk in stream:
-            added = acc.feed(chunk)
-            if update_final and added:
-                cur = "".join(acc.content_parts).strip()
-                if cur:
-                    self.session.final_message = cur[-4000:]
-        return acc.build()
+        prev_final = self.session.final_message
+        usable = self.usable_time_left()
+        req_tmo = max(5.0, min(1200.0, usable)) if usable is not None else 1200.0
+
+        async def _consume() -> LLMReply:
+            stream = await self.client.chat.completions.create(**kwargs)
+            async for chunk in stream:
+                added = acc.feed(chunk)
+                if update_final and added:
+                    cur = "".join(acc.content_parts).strip()
+                    if cur:
+                        self.session.final_message = cur[-4000:]
+            return acc.build()
+
+        try:
+            reply = await asyncio.wait_for(_consume(), timeout=req_tmo)
+        except Exception:
+            if update_final:
+                self.session.final_message = prev_final
+            raise
+        if not reply.finish_reason:
+            if update_final:
+                self.session.final_message = prev_final
+            raise ConnectionError("SSE stream ended without finish_reason; discarding partial turn and retrying")
+        return reply
 
     async def _stream_responses_once(
         self,
@@ -1243,7 +1277,10 @@ class EngineeringAgent:
                     )
                 )
                 if status in (400, 404, 422) or is_remediable_stream_err:
-                    if ("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api):
+                    if (
+                        (("responses" in msg and "chat" in msg) or (status == 404 and not self.use_responses_api))
+                        and model_kind(self.cfg.model) not in ("gemini", "claude")
+                    ):
                         self.use_responses_api = True
                         continue
                     img_lim = _parse_image_limit_from_error(msg)
@@ -1306,6 +1343,15 @@ class EngineeringAgent:
                     if "reasoning_effort" in msg and self.effort_override != "NONE":
                         self.effort_override = "high" if self.effort_override == "DEFAULT" else "NONE"
                         continue
+                    if "reasoning_content" in msg:
+                        stripped_rc = False
+                        for m in messages:
+                            if m.get("role") == "assistant" and "reasoning_content" in m:
+                                m.pop("reasoning_content", None)
+                                stripped_rc = True
+                        if stripped_rc:
+                            await self.session.log("Stripped reasoning_content from history after endpoint rejection")
+                            continue
                     if any(k in msg for k in ("context", "token", "too long", "maximum")):
                         parsed_lim = _parse_context_limit_from_error(msg)
                         if parsed_lim:
@@ -1471,8 +1517,14 @@ class EngineeringAgent:
 
         if name == "read_file":
             path = str(args.get("path") or "").strip()
-            offset = max(1, int(args.get("offset") or 1))
-            limit = max(1, min(1000, int(args.get("limit") or 250)))
+            try:
+                offset = max(1, int(float(args.get("offset")))) if args.get("offset") not in (None, "") else 1
+            except (TypeError, ValueError):
+                offset = 1
+            try:
+                limit = max(1, min(1000, int(float(args.get("limit"))))) if args.get("limit") not in (None, "") else 250
+            except (TypeError, ValueError):
+                limit = 250
             if path.startswith("obs://"):
                 stored = self.obs_store.retrieve(path)
                 if stored is None:
@@ -1731,7 +1783,7 @@ class EngineeringAgent:
 
         for pe_turn in range(turn_cap):
             usable = self.usable_time_left()
-            if usable is not None and usable <= 30.0:
+            if (usable is not None and usable <= 30.0) or self.cum_total_tokens >= self.max_total_tokens:
                 return True, []
             reply = await self.complete(pe_msgs, pe_tool_schemas, role_label="pe", update_final=False)
             self.turns += 1
@@ -1760,7 +1812,7 @@ class EngineeringAgent:
                         "role": "user",
                         "content": (
                             "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
-                            "calling any inspection tool (`read_file`, `view_pdf`, `bash`, or `manage_facts`). "
+                            "calling any inspection tool (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
                             "You MUST read at least one deliverable/source file on disk to verify values "
                             "and formatting before issuing a PASS verdict."
                         ),
@@ -1787,7 +1839,7 @@ class EngineeringAgent:
 
         # Force an explicit text-only verdict if tool budget exhausted mid-tool-loop.
         usable = self.usable_time_left()
-        if usable is None or usable > 30.0:
+        if (usable is None or usable > 30.0) and self.cum_total_tokens < self.max_total_tokens:
             pe_msgs.append({
                 "role": "user",
                 "content": (
@@ -2145,7 +2197,11 @@ class EngineeringAgent:
                     break
 
                 # Layer 2 fresh-context read-only PE audit (strictly bounded by budget & max reviews)
-                if self.cfg.enable_pe_mode == "1" and pe_reviews_done < self.cfg.max_pe_reviews:
+                if (
+                    self.cfg.enable_pe_mode == "1"
+                    and pe_reviews_done < self.cfg.max_pe_reviews
+                    and self.cum_total_tokens < self.max_total_tokens
+                ):
                     rem = self.session.time_left()
                     if rem is None or rem > self.cfg.pe_cutoff_sec:
                         pe_reviews_done += 1

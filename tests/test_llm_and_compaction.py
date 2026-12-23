@@ -139,7 +139,7 @@ class TestLLMAndCompaction(unittest.TestCase):
         self.assertEqual(msg["tool_calls"][0]["function"]["name"], "bash")
         self.assertEqual(msg["tool_calls"][0]["function"]["arguments"], '{"command":"ls"}')
         self.assertEqual(msg["tool_calls"][0]["extra_content"], {"sig": "tc_sig"})
-        self.assertEqual(msg["tool_calls"][0]["function"]["extra_fields"], {"thought": "x"})
+        self.assertNotIn("extra_fields", msg["tool_calls"][0]["function"])
         self.assertEqual(msg["thinking_blocks"][0]["signature"], "sig_c")
         self.assertEqual(rep.cache_read_tokens, 30)
 
@@ -244,7 +244,7 @@ class TestLLMAndCompaction(unittest.TestCase):
         async def _run() -> None:
             sess = _FakeSession()
             cfg = harness.HarnessConfig(
-                model="google-cloud/gemini-4-neon",
+                model="openai/gpt-5",
                 base_url="http://mock/v1",
                 api_key="k",
                 enable_manifest=False,
@@ -694,6 +694,118 @@ class TestLLMAndCompaction(unittest.TestCase):
             self.assertGreaterEqual(ag.cum_total_tokens, int(ag.max_total_tokens * 0.85))
             await ag.complete(msgs, tools=None, role_label="worker")
             self.assertGreaterEqual(ag.cum_total_tokens, ag.max_total_tokens)
+
+        asyncio.run(_run())
+
+
+    def test_wave31_finish_reason_safe_args_merge_and_gemini_no_responses(self) -> None:
+        # 1) Duplicate streamed function names don't double-concat ("bashbash")
+        acc = harness._DeltaAccumulator()
+        for idx_i, arg in enumerate(('{"com', 'mand":"ok"}')):
+            acc.feed(types.SimpleNamespace(
+                usage=None,
+                choices=[types.SimpleNamespace(
+                    finish_reason=("tool_calls" if idx_i == 1 else None),
+                    delta=types.SimpleNamespace(
+                        content=None,
+                        reasoning_content="",
+                        model_extra={},
+                        tool_calls=[types.SimpleNamespace(
+                            index=0, id="tc_dup", model_extra={},
+                            function=types.SimpleNamespace(name="bash", arguments=arg, model_extra={"thought": "drop"}),
+                        )],
+                    ),
+                )],
+            ))
+        built = acc.build()
+        self.assertEqual(built.tool_calls[0]["function"]["name"], "bash")
+        self.assertNotIn("extra_fields", built.tool_calls[0]["function"])
+
+        # 2) Consecutive user messages merge cleanly inside build_chat_kwargs
+        merged_kw = harness.build_chat_kwargs(
+            "google-cloud/gemini-4-neon",
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+                {"role": "user", "content": "warning text"},
+            ],
+            None,
+            enable_cache=True,
+        )
+        self.assertEqual(len(merged_kw["messages"]), 2)
+        self.assertEqual(len(merged_kw["messages"][1]["content"]), 2)
+
+        # 3) Missing finish_reason retries & restores final_message; non-numeric args never crash; Gemini never flips to Responses
+        async def _run() -> None:
+            sess = _FakeSession()
+            sess.final_message = "PREV_SAFE"
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon", base_url="http://localhost", api_key="k",
+                enable_manifest=False, enable_ledger=False, enable_vision=False, enable_sandbox=False,
+                enable_pe_mode="0", enable_cache=True, enable_obs_mask=False, max_pe_reviews=0,
+                max_l1_retries=0, max_worker_turns=5, pe_max_turns=1, tool_result_chars=1000,
+                keep_recent_results=2, max_images=2, finish_margin_sec=10, pe_cutoff_sec=10,
+            )
+            calls = {"n": 0}
+            orig_sleep = asyncio.sleep
+
+            async def _no_sleep(_):
+                return None
+
+            async def _chat_trunc(**kwargs):
+                calls["n"] += 1
+                async def _chunks():
+                    if calls["n"] == 1:
+                        yield types.SimpleNamespace(
+                            usage=None,
+                            choices=[types.SimpleNamespace(
+                                finish_reason=None,
+                                delta=types.SimpleNamespace(content="HALF_PARTIAL", reasoning_content="", model_extra={}, tool_calls=[]),
+                            )],
+                        )
+                    else:
+                        yield types.SimpleNamespace(
+                            usage=types.SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                            choices=[types.SimpleNamespace(
+                                finish_reason="stop",
+                                delta=types.SimpleNamespace(content="FULL_OK", reasoning_content="", model_extra={}, tool_calls=[]),
+                            )],
+                        )
+                return _chunks()
+
+            ag = harness.EngineeringAgent(
+                sess, cfg,
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_trunc)),
+                    responses=types.SimpleNamespace(create=_chat_trunc),
+                    close=lambda: orig_sleep(0),
+                ),
+            )
+            asyncio.sleep = _no_sleep  # type: ignore[assignment]
+            try:
+                rep = await ag.complete([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], None)
+            finally:
+                asyncio.sleep = orig_sleep
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(rep.content, "FULL_OK")
+            self.assertEqual(ag.exec_timeout("300s"), 120)
+            out_rf, _ = await ag.run_tool("read_file", '{"path":"obs://missing","offset":"abc","limit":"bad"}', readonly_mode=False)
+            self.assertIn("not found", out_rf)
+
+            # Gemini 404 must NOT flip use_responses_api=True
+            async def _chat_404(**kwargs):
+                raise _BadRequestError(404, "not found: responses preferred over chat")
+            ag2 = harness.EngineeringAgent(
+                _FakeSession(), cfg,
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat_404)),
+                    responses=types.SimpleNamespace(create=_chat_404),
+                    close=lambda: orig_sleep(0),
+                ),
+            )
+            with self.assertRaises(_BadRequestError):
+                await ag2.complete([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], None)
+            self.assertFalse(ag2.use_responses_api)
 
         asyncio.run(_run())
 
