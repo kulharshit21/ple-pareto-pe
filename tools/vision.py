@@ -12,7 +12,7 @@ from typing import Any
 
 import taskbridge
 
-from tools import exec_output, exec_succeeded, parse_last_json
+from tools import exec_output, exec_succeeded, parse_last_json, safe_bounded_int
 
 MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_DIM = 2048
@@ -382,10 +382,7 @@ async def inspect_image_tool(
         crop = validate_box(args.get("crop_box"))
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)}), None
-    try:
-        max_dim = max(64, min(4096, int(float(args.get("max_dim"))))) if args.get("max_dim") not in (None, "") else MAX_IMAGE_DIM
-    except (TypeError, ValueError):
-        max_dim = MAX_IMAGE_DIM
+    max_dim = safe_bounded_int(args.get("max_dim"), MAX_IMAGE_DIM, 64, 4096)
 
     # Check task file size first so >10MB files don't fail TaskError on read_file.
     sz_res = await session.exec(
@@ -465,14 +462,8 @@ async def inspect_pdf_tool(
         region = validate_box(args.get("region"), default=[0.0, 0.0, 1.0, 1.0]) or (0.0, 0.0, 1.0, 1.0)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)}), None
-    try:
-        page = max(1, int(float(args.get("page")))) if args.get("page") not in (None, "") else 1
-    except (TypeError, ValueError):
-        page = 1
-    try:
-        dpi = max(72, min(300, int(float(args.get("dpi"))))) if args.get("dpi") not in (None, "") else 150
-    except (TypeError, ValueError):
-        dpi = 150
+    page = safe_bounded_int(args.get("page"), 1, 1, 10_000)
+    dpi = safe_bounded_int(args.get("dpi"), 150, 72, 300)
     query = str(args.get("search_query") or "")
     tmp_png = "/tmp/_ple_view_pdf.png"
     try:

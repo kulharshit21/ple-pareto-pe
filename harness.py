@@ -33,7 +33,7 @@ if any("httpx2" in getattr(b, "__module__", "") for b in openai.DefaultAsyncHttp
 else:
     import httpx as _httpx  # type: ignore
 
-from tools import exec_output, exec_succeeded
+from tools import exec_output, exec_succeeded, safe_bounded_int
 from tools.ledger import (
     MANAGE_FACTS_LIST_SCHEMA,
     MANAGE_FACTS_SCHEMA,
@@ -624,6 +624,10 @@ class LLMReply:
         return msg
 
 
+class _TokenBudgetReached(RuntimeError):
+    """Raised before dispatching an LLM call once cumulative tokens hit max_total_tokens."""
+
+
 class _DeltaAccumulator:
     """Merge OpenAI / Gemini / Claude Chat Completions SSE chunks faithfully."""
 
@@ -634,6 +638,8 @@ class _DeltaAccumulator:
         self.tool_calls_list: list[dict[str, Any]] = []
         self._slot_by_idx: dict[int, int] = {}
         self._slot_by_id: dict[str, int] = {}
+        self._open_null_idx_slots = 0
+        self.ambiguous_tool_calls = False
         self.extra_content: dict[str, Any] | None = None
         self.finish_reason: str | None = None
         self.input_tokens = 0
@@ -717,6 +723,9 @@ class _DeltaAccumulator:
                         slot = cand
                 seen_idx_in_chunk.add(tidx)
             elif not tc_id and pos == 0 and self.tool_calls_list:
+                if self._open_null_idx_slots > 1 and not fn_name:
+                    self.ambiguous_tool_calls = True
+                    return ""
                 cand = len(self.tool_calls_list) - 1
                 if not (fn_name and self.tool_calls_list[cand]["function"]["arguments"].strip()):
                     slot = cand
@@ -726,6 +735,8 @@ class _DeltaAccumulator:
                 self.tool_calls_list.append(
                     {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
+                if raw_idx is None:
+                    self._open_null_idx_slots += 1
             if tc_id:
                 self._slot_by_id[tc_id] = slot
                 self.tool_calls_list[slot]["id"] = tc_id
@@ -1056,6 +1067,7 @@ class EngineeringAgent:
         self.bash_calls_done = 0
         self.last_bash_turn = -1
         self.last_script_write_turn = -1
+        self._last_pe_skipped = False
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1076,11 +1088,7 @@ class EngineeringAgent:
         return max(0.0, rem - self._effective_margin())
 
     def exec_timeout(self, requested: Any = None) -> int:
-        try:
-            req = int(float(requested)) if requested not in (None, "") else 120
-        except (TypeError, ValueError):
-            req = 120
-        capped = max(1, min(600, req))
+        capped = safe_bounded_int(requested, 120, 1, 600)
         usable = self.usable_time_left()
         if usable is not None:
             return max(1, min(capped, int(usable)))
@@ -1142,6 +1150,12 @@ class EngineeringAgent:
             if update_final:
                 self.session.final_message = prev_final
             raise
+        if acc.ambiguous_tool_calls:
+            if update_final:
+                self.session.final_message = prev_final
+            raise ConnectionError(
+                "Ambiguous SSE tool_calls continuation without id or index; discarding partial turn and retrying"
+            )
         if not reply.finish_reason:
             if update_final:
                 self.session.final_message = prev_final
@@ -1224,6 +1238,10 @@ class EngineeringAgent:
             usable = self.usable_time_left()
             if usable is not None and usable <= 1.0 and role_label != "wrapup":
                 raise TimeoutError("Deadline margin reached before LLM call")
+            if self.cum_total_tokens >= self.max_total_tokens and role_label != "wrapup":
+                raise _TokenBudgetReached(
+                    f"Combined token budget reached ({self.cum_total_tokens}/{self.max_total_tokens})"
+                )
 
             try:
                 if self.use_responses_api:
@@ -1239,7 +1257,7 @@ class EngineeringAgent:
                     cache_read_tokens=reply.cache_read_tokens,
                 )
                 return reply
-            except (taskbridge.Cancelled, asyncio.CancelledError):
+            except (taskbridge.Cancelled, asyncio.CancelledError, _TokenBudgetReached):
                 raise
             except Exception as exc:
                 last_exc = exc
@@ -1443,7 +1461,7 @@ class EngineeringAgent:
         summary_text = ""
         try:
             usable = self.usable_time_left()
-            if usable is None or usable > 20.0:
+            if self.cum_total_tokens < self.max_total_tokens and (usable is None or usable > 20.0):
                 sum_cap = min(48_000, max(16_000, self.compact_at_tokens))
                 sum_msgs = [
                     {"role": "system", "content": SUMMARY_PROMPT},
@@ -1453,6 +1471,8 @@ class EngineeringAgent:
                 summary_text = (sum_reply.content or "").strip()
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
+        except _TokenBudgetReached:
+            return False
         except Exception:
             summary_text = f"[Compacted {len(dropped)} earlier messages to fit context window.]"
 
@@ -1480,6 +1500,7 @@ class EngineeringAgent:
         raw_args: str,
         *,
         readonly_mode: bool = False,
+        allowed_tools: set[str] | None = None,
     ) -> tuple[str, PendingImage | None]:
         """Dispatch tool call cleanly and safely clip large outputs."""
         try:
@@ -1489,8 +1510,11 @@ class EngineeringAgent:
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"invalid tool JSON arguments: {exc}"}), None
 
-        if readonly_mode and name in ("bash", "write_file", "edit_file", "mcp_call"):
-            return json.dumps({"ok": False, "error": f"tool {name!r} forbidden in read-only PE review mode"}), None
+        if readonly_mode:
+            if allowed_tools is not None and name not in allowed_tools:
+                return json.dumps({"ok": False, "error": f"tool {name!r} not in read-only allowlist"}), None
+            if name in ("bash", "write_file", "edit_file", "mcp_call"):
+                return json.dumps({"ok": False, "error": f"tool {name!r} forbidden in read-only PE review mode"}), None
 
         if name == "bash":
             raw_cmd = args.get("command")
@@ -1517,14 +1541,8 @@ class EngineeringAgent:
 
         if name == "read_file":
             path = str(args.get("path") or "").strip()
-            try:
-                offset = max(1, int(float(args.get("offset")))) if args.get("offset") not in (None, "") else 1
-            except (TypeError, ValueError):
-                offset = 1
-            try:
-                limit = max(1, min(1000, int(float(args.get("limit"))))) if args.get("limit") not in (None, "") else 250
-            except (TypeError, ValueError):
-                limit = 250
+            offset = safe_bounded_int(args.get("offset"), 1, 1, 10_000_000)
+            limit = safe_bounded_int(args.get("limit"), 250, 1, 1000)
             if path.startswith("obs://"):
                 stored = self.obs_store.retrieve(path)
                 if stored is None:
@@ -1633,7 +1651,11 @@ class EngineeringAgent:
             return self.ledger.handle(args), None
 
         if name == "mcp_find":
-            return clip(self.mcp.find_tools(args.get("query", ""), args.get("server")), self.cfg.tool_result_chars), None
+            raw_q = args.get("query")
+            raw_srv = args.get("server")
+            q_str = raw_q if isinstance(raw_q, str) else ""
+            srv_str = raw_srv if isinstance(raw_srv, str) and raw_srv else None
+            return clip(self.mcp.find_tools(q_str, srv_str), self.cfg.tool_result_chars), None
 
         if name == "mcp_call":
             out = await self.mcp.call_mcp(str(args.get("server") or ""), str(args.get("tool") or ""), args.get("arguments") or {})
@@ -1779,13 +1801,29 @@ class EngineeringAgent:
             {"role": "user", "content": brief},
         ]
         pe_tool_schemas = self.pe_tools()
+        allowed_pe_names = {str((t.get("function") or {}).get("name") or "") for t in pe_tool_schemas}
         pe_read_calls = 0
+        self._last_pe_skipped = False
+
+        def _is_ok_tool_result(txt: str) -> bool:
+            try:
+                obj = json.loads(txt)
+                if isinstance(obj, dict) and obj.get("ok") is False:
+                    return False
+            except Exception:
+                pass
+            return True
 
         for pe_turn in range(turn_cap):
             usable = self.usable_time_left()
             if (usable is not None and usable <= 30.0) or self.cum_total_tokens >= self.max_total_tokens:
+                self._last_pe_skipped = True
                 return True, []
-            reply = await self.complete(pe_msgs, pe_tool_schemas, role_label="pe", update_final=False)
+            try:
+                reply = await self.complete(pe_msgs, pe_tool_schemas, role_label="pe", update_final=False)
+            except _TokenBudgetReached:
+                self._last_pe_skipped = True
+                return True, []
             self.turns += 1
             await emit_telem(
                 self.session,
@@ -1812,21 +1850,40 @@ class EngineeringAgent:
                         "role": "user",
                         "content": (
                             "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
-                            "calling any inspection tool (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
-                            "You MUST read at least one deliverable/source file on disk to verify values "
+                            "completing a successful inspection tool call (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
+                            "Read at least one deliverable/source file on disk to verify values "
                             "and formatting before issuing a PASS verdict."
                         ),
                     })
                     continue
                 return verdict_pass, verdict_issues
 
+            if reply.finish_reason == "length":
+                pe_msgs.append({
+                    "role": "user",
+                    "content": (
+                        "Previous tool call batch hit the token length ceiling and was NOT executed. "
+                        "Reissue concise inspection calls or output your final `PASS`/`FAIL:` verdict."
+                    ),
+                })
+                continue
+
             pending_imgs: list[PendingImage] = []
             for tc in reply.tool_calls:
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name", ""))
-                if fn_name in ("read_file", "view_pdf", "view_image", "bash", "manage_facts"):
+                out_txt, img = await self.run_tool(
+                    fn_name,
+                    fn.get("arguments", ""),
+                    readonly_mode=True,
+                    allowed_tools=allowed_pe_names,
+                )
+                if (
+                    fn_name in allowed_pe_names
+                    and (fn_name in ("read_file", "view_pdf", "view_image", "manage_facts") or fn_name.startswith("mcp_"))
+                    and _is_ok_tool_result(out_txt)
+                ):
                     pe_read_calls += 1
-                out_txt, img = await self.run_tool(fn_name, fn.get("arguments", ""), readonly_mode=True)
                 pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
                 if img is not None:
                     pending_imgs.append(img)
@@ -1848,7 +1905,11 @@ class EngineeringAgent:
                     "concrete actionable issues."
                 ),
             })
-            final_reply = await self.complete(pe_msgs, tools=None, role_label="pe", update_final=False)
+            try:
+                final_reply = await self.complete(pe_msgs, tools=None, role_label="pe", update_final=False)
+            except _TokenBudgetReached:
+                self._last_pe_skipped = True
+                return True, []
             self.turns += 1
             await emit_telem(
                 self.session,
@@ -1862,6 +1923,7 @@ class EngineeringAgent:
             )
             return parse_pe_verdict(final_reply.content)
 
+        self._last_pe_skipped = True
         return True, []
 
     async def solve(self) -> str:
@@ -2060,6 +2122,9 @@ class EngineeringAgent:
 
                 try:
                     reply = await self.complete(messages, tools, role_label="worker", update_final=True)
+                except _TokenBudgetReached:
+                    end_reason = "token_budget"
+                    break
                 except TimeoutError:
                     end_reason = "deadline"
                     break
@@ -2084,6 +2149,19 @@ class EngineeringAgent:
                     self.session.final_message = last_summary[-4000:]
 
                 if reply.tool_calls:
+                    if reply.finish_reason == "length":
+                        length_cutoffs += 1
+                        if length_cutoffs >= 2 and self.effort_override in ("DEFAULT", "high", "max"):
+                            self.effort_override = "medium"
+                        await self.session.log("Discarded truncated tool_calls batch (finish_reason=length)")
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Previous tool call batch hit the token length ceiling and was NOT executed. "
+                                "Keep reasoning brief and emit complete, smaller tool calls (or write code to a file) before finishing."
+                            ),
+                        })
+                        continue
                     length_cutoffs = 0
                     cur_sig = tuple(
                         (
@@ -2214,8 +2292,14 @@ class EngineeringAgent:
                             last_summary,
                             prior_issues=last_pe_issues or None,
                         )
-                        await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=("PASS" if pe_ok else "FAIL"))
-                        if not pe_ok:
+                        pe_verdict_lbl = "SKIPPED" if self._last_pe_skipped else ("PASS" if pe_ok else "FAIL")
+                        await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=pe_verdict_lbl)
+                        if self._last_pe_skipped:
+                            await self.session.log("[gate_l2] skipped due to time or token budget margin")
+                            if self.cum_total_tokens >= self.max_total_tokens:
+                                end_reason = "token_budget"
+                                break
+                        elif not pe_ok:
                             last_pe_issues = list(pe_issues)
                             await self.session.log("[gate_l2] " + " | ".join(str(x)[:160] for x in pe_issues[:6]))
                             messages.append({

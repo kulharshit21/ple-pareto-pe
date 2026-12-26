@@ -821,6 +821,82 @@ class TestToolsAndGates(unittest.TestCase):
                     self.assertIn("openproject_list_work_packages", psum)
                     self.assertIn("nextcloud_upload_file", psum)
 
+                    # Wave 32: empty PE verdict is FAIL (never silent PASS)
+                    ok_emp_v, emp_v_issues = pe_gate.parse_pe_verdict("   \n  ")
+                    self.assertFalse(ok_emp_v)
+                    self.assertTrue(emp_v_issues)
+
+                    # Wave 32: SANDBOX_PROMPT_NOTE matches voltage_drop_pct kwarg name (x_ohm_per_km)
+                    self.assertIn("x_ohm_per_km=", sandbox.SANDBOX_PROMPT_NOTE)
+                    self.assertNotIn("X_km=", sandbox.SANDBOX_PROMPT_NOTE)
+
+                    # Wave 32: L1 timeout (exit 137) returns False/unchecked instead of silent pass
+                    class _TimeoutExecSess:
+                        def __init__(self, d: Path) -> None:
+                            self.d = d
+
+                        async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                            if "_ple_l1" in cmd or "_L1_CHECK" in cmd or "err_tokens" in cmd:
+                                return {"exit_code": 137, "output": "", "timed_out": True}
+                            return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": [str(self.d / "output" / "memo.md")]})}
+
+                    tmo_ok, tmo_issues, _ = await pe_gate.run_layer1_audit(_TimeoutExecSess(empty_sess.tmp_dir), {}, None, workdir=str(empty_sess.tmp_dir))  # type: ignore[arg-type]
+                    self.assertFalse(tmo_ok)
+                    self.assertTrue(any("unchecked" in it.lower() for it in tmo_issues))
+
+                    # Wave 32: '!' inside a real directory name must still execute output/solution.py
+                    with tempfile.TemporaryDirectory() as td_bang:
+                        bang_dir = Path(td_bang) / "dir!bang"
+                        bang_out = bang_dir / "output"
+                        bang_out.mkdir(parents=True, exist_ok=True)
+                        (bang_out / "solution.py").write_text("raise RuntimeError('bang_executed')\n", encoding="utf-8")
+                        bang_sess = _MockSession(bang_dir)
+                        ok_b, issues_b, _ = await pe_gate.run_layer1_audit(bang_sess, {}, None, workdir=str(bang_dir))
+                        self.assertFalse(ok_b)
+                        self.assertTrue(any("bang_executed" in it for it in issues_b), msg=str(issues_b))
+
+                    # Wave 32: stale parent-dir IFC must NOT be inspected when output/solution.py writes nothing
+                    import shutil as _shutil
+                    with tempfile.TemporaryDirectory() as td_ifc:
+                        base_tmp = Path(td_ifc).anchor + "tmp"
+                        b_snap_p = Path(base_tmp) / "_ple_runtime" / "baseline_snapshot.json"
+                        if b_snap_p.is_file():
+                            b_snap_p.unlink()
+                        parent_ifc = Path(td_ifc) / "stale_input.ifc"
+                        parent_ifc.write_text("BAD_STALE_INPUT_IFC", encoding="utf-8")
+                        pst = parent_ifc.lstat()
+                        base_ifc_snap = {str(parent_ifc): {"size": int(pst.st_size), "mtime_ns": int(pst.st_mtime_ns)}}
+                        out_ifc_dir = Path(td_ifc) / "output"
+                        out_ifc_dir.mkdir(parents=True, exist_ok=True)
+                        (out_ifc_dir / "solution.py").write_text("# targets model.ifc but writes nothing\n", encoding="utf-8")
+                        ifc_sess = _MockSession(Path(td_ifc))
+                        ok_i, issues_i, _ = await pe_gate.run_layer1_audit(ifc_sess, base_ifc_snap, None, workdir=str(td_ifc))
+                        self.assertFalse(ok_i)
+                        joined_i = "\n".join(issues_i)
+                        self.assertNotIn("stale_input.ifc", joined_i)
+                        self.assertIn("fresh/updated IFC", joined_i)
+
+                    # Wave 32: backup_deliverables preserves first valid backup across repeat calls
+                    with tempfile.TemporaryDirectory() as td_bak:
+                        bak_dir = Path(td_bak).anchor + "tmp/_ple_backup"
+                        _shutil.rmtree(bak_dir, ignore_errors=True)
+                        try:
+                            bak_sess = _MockSession(Path(td_bak))
+                            target_f = Path(td_bak) / "output" / "r.txt"
+                            target_f.parent.mkdir(parents=True, exist_ok=True)
+                            target_f.write_text("GOOD_V1", encoding="utf-8")
+                            c1 = await pe_gate.backup_deliverables(bak_sess, [str(target_f)])
+                            target_f.write_text("BROKEN_V2", encoding="utf-8")
+                            c2 = await pe_gate.backup_deliverables(bak_sess, [str(target_f)])
+                            self.assertEqual(len(c1), 1)
+                            self.assertEqual(len(c2), 0)
+                            target_f.write_text("", encoding="utf-8")
+                            rest = await pe_gate.restore_zero_byte_deliverables(bak_sess)
+                            self.assertEqual(rest, [str(target_f)])
+                            self.assertEqual(target_f.read_text(encoding="utf-8"), "GOOD_V1")
+                        finally:
+                            _shutil.rmtree(bak_dir, ignore_errors=True)
+
         asyncio.run(_run())
 
 

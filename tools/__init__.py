@@ -3,7 +3,27 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
+
+
+def safe_bounded_int(val: Any, default: int, lo: int, hi: int) -> int:
+    """Parse a finite integer bounded to [lo, hi], rejecting bools, NaN/Inf, overflow, and junk."""
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    if not isinstance(val, (int, float, str)):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    try:
+        iv = int(num)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, iv))
 
 
 def exec_succeeded(res: dict[str, Any]) -> bool:

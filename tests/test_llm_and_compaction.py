@@ -809,6 +809,173 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave32_safe_args_ambiguous_sse_budget_and_readonly_allowlist(self) -> None:
+        from tools import safe_bounded_int
+
+        for bad in ("inf", "-inf", "nan", "1e400", 10**400, float("inf"), float("nan"), True, False, None, "", [], {}):
+            self.assertEqual(safe_bounded_int(bad, 120, 1, 600), 120)
+        self.assertEqual(safe_bounded_int("45.9", 120, 1, 600), 45)
+        self.assertEqual(safe_bounded_int(9999, 120, 1, 600), 600)
+
+        # Ambiguous continuation across 2 open index=None tool calls must flag ambiguous_tool_calls
+        acc = harness._DeltaAccumulator()
+        acc.feed(types.SimpleNamespace(
+            usage=None,
+            choices=[types.SimpleNamespace(
+                finish_reason=None,
+                delta=types.SimpleNamespace(
+                    content=None, reasoning_content="", model_extra={},
+                    tool_calls=[
+                        types.SimpleNamespace(index=None, id="c1", model_extra={}, function=types.SimpleNamespace(name="read_file", arguments="{")),
+                        types.SimpleNamespace(index=None, id="c2", model_extra={}, function=types.SimpleNamespace(name="read_file", arguments="{")),
+                    ],
+                ),
+            )],
+        ))
+        acc.feed(types.SimpleNamespace(
+            usage=None,
+            choices=[types.SimpleNamespace(
+                finish_reason="tool_calls",
+                delta=types.SimpleNamespace(
+                    content=None, reasoning_content="", model_extra={},
+                    tool_calls=[
+                        types.SimpleNamespace(index=None, id=None, model_extra={}, function=types.SimpleNamespace(name="", arguments="}")),
+                    ],
+                ),
+            )],
+        ))
+        self.assertTrue(acc.ambiguous_tool_calls)
+
+        async def _run() -> None:
+            sess = _FakeSession()
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon", base_url="http://localhost", api_key="k",
+                enable_manifest=False, enable_ledger=True, enable_vision=False, enable_sandbox=False,
+                enable_pe_mode="1", enable_cache=True, enable_obs_mask=False, max_pe_reviews=1,
+                max_l1_retries=0, max_worker_turns=10, pe_max_turns=3, tool_result_chars=1000,
+                keep_recent_results=2, max_images=2, finish_margin_sec=10, pe_cutoff_sec=10,
+            )
+            orig_sleep = asyncio.sleep
+
+            async def _no_sleep(_):
+                return None
+
+            ag = harness.EngineeringAgent(
+                sess, cfg,
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_no_sleep)),
+                    responses=types.SimpleNamespace(create=_no_sleep),
+                    close=lambda: _no_sleep(0),
+                ),
+            )
+            # Non-string mcp_find args never raise AttributeError
+            out_mf, _ = await ag.run_tool("mcp_find", '{"query": 123, "server": ["bad"]}')
+            self.assertTrue(json.loads(out_mf)["ok"])
+            # Safe exec_timeout on extreme exponent / bool
+            self.assertEqual(ag.exec_timeout("1e400"), 120)
+            self.assertEqual(ag.exec_timeout(True), 120)
+            # Read-only allowlist blocks unregistered direct MCP writer
+            called = {"w": False}
+
+            async def _fake_call_tool(tname, targs):
+                called["w"] = True
+                return {"ok": True}
+
+            ag.mcp.clients["apps"] = types.SimpleNamespace(call_tool=_fake_call_tool)
+            out_ro, _ = await ag.run_tool(
+                "mcp_apps__delete_item",
+                '{"id": 1}',
+                readonly_mode=True,
+                allowed_tools={"read_file", "manage_facts"},
+            )
+            self.assertFalse(json.loads(out_ro)["ok"])
+            self.assertFalse(called["w"])
+
+            # Central 94M usage preflight blocks complete() and compact() without calling API
+            hit = {"api": 0}
+
+            async def _count_chat(**kwargs):
+                hit["api"] += 1
+                raise AssertionError("API must not be called once cum_total_tokens >= max_total_tokens")
+
+            ag.client = types.SimpleNamespace(
+                chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_count_chat)),
+                responses=types.SimpleNamespace(create=_count_chat),
+                close=lambda: _no_sleep(0),
+            )
+            ag.cum_total_tokens = ag.max_total_tokens
+            with self.assertRaises(harness._TokenBudgetReached):
+                await ag.complete([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], None)
+            self.assertEqual(hit["api"], 0)
+            # Length-truncated tool_calls batch in solve() must NOT execute tools
+            ag_len = harness.EngineeringAgent(
+                _FakeSession(),
+                harness.HarnessConfig(**{**cfg.__dict__, "enable_pe_mode": "0", "max_worker_turns": 3}),
+                client=object(),  # type: ignore[arg-type]
+            )
+            seq = {"n": 0, "ran": 0}
+
+            async def _fake_complete(messages, tools, *, role_label="worker", update_final=True):
+                seq["n"] += 1
+                if seq["n"] == 1:
+                    return harness.LLMReply(
+                        content="partial",
+                        finish_reason="length",
+                        tool_calls=[{"id": "t1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo hi"}'}}],
+                    )
+                return harness.LLMReply(content="Done cleanly.", finish_reason="stop")
+
+            async def _fake_run_tool(name, raw_args, **kwargs):
+                seq["ran"] += 1
+                return '{"ok": true}', None
+
+            ag_len.complete = _fake_complete  # type: ignore[method-assign]
+            ag_len.run_tool = _fake_run_tool  # type: ignore[method-assign]
+            await ag_len.solve()
+            self.assertEqual(seq["ran"], 0)
+            self.assertEqual(seq["n"], 2)
+
+            # Ambiguous SSE stream retries cleanly via _stream_chat_once -> ConnectionError
+            async def _ambig_stream(**kwargs):
+                async def _gen():
+                    yield types.SimpleNamespace(
+                        usage=None,
+                        choices=[types.SimpleNamespace(
+                            finish_reason=None,
+                            delta=types.SimpleNamespace(
+                                content=None, reasoning_content="", model_extra={},
+                                tool_calls=[
+                                    types.SimpleNamespace(index=None, id="c1", model_extra={}, function=types.SimpleNamespace(name="a", arguments="{")),
+                                    types.SimpleNamespace(index=None, id="c2", model_extra={}, function=types.SimpleNamespace(name="b", arguments="{")),
+                                ],
+                            ),
+                        )],
+                    )
+                    yield types.SimpleNamespace(
+                        usage=None,
+                        choices=[types.SimpleNamespace(
+                            finish_reason="tool_calls",
+                            delta=types.SimpleNamespace(
+                                content=None, reasoning_content="", model_extra={},
+                                tool_calls=[types.SimpleNamespace(index=None, id=None, model_extra={}, function=types.SimpleNamespace(name="", arguments="}"))],
+                            ),
+                        )],
+                    )
+                return _gen()
+
+            ag_amb = harness.EngineeringAgent(
+                _FakeSession(), cfg,
+                client=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_ambig_stream)),
+                    responses=types.SimpleNamespace(create=_ambig_stream),
+                    close=lambda: _no_sleep(0),
+                ),
+            )
+            with self.assertRaises(ConnectionError):
+                await ag_amb._stream_chat_once([{"role": "user", "content": "x"}], None)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

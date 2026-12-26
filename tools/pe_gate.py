@@ -210,18 +210,30 @@ def _check_one(p, label):
             )
         if (
             py_ok
-            and "!" not in label
+            and "!/" not in label
             and is_entry
             and ("/output/" in p_norm or "/submission/" in p_norm)
         ):
             import subprocess
             uses_ifc = (b"ifcopenshell" in src_bytes or b".ifc" in src_bytes)
             tmp_ifc = "/tmp/_ple_l1_model.ifc" if uses_ifc else None
+            cwd_now = os.path.dirname(p) or "/app"
+            pre_ifcs = {}
+            if uses_ifc and os.path.isdir(cwd_now):
+                for fn in os.listdir(cwd_now):
+                    if fn.lower().endswith(".ifc"):
+                        fp = os.path.join(cwd_now, fn)
+                        if os.path.isfile(fp):
+                            try:
+                                st_i = os.lstat(fp)
+                                pre_ifcs[fp] = (int(st_i.st_size), int(getattr(st_i, "st_mtime_ns", int(st_i.st_mtime * 1e9))))
+                            except OSError:
+                                pass
             cmd_py = [sys.executable, p, tmp_ifc] if tmp_ifc else [sys.executable, p]
             try:
                 proc = subprocess.run(
                     cmd_py,
-                    cwd=os.path.dirname(p) or "/app",
+                    cwd=cwd_now,
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -237,23 +249,30 @@ def _check_one(p, label):
                     if tmp_ifc and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
                         _check_one(tmp_ifc, f"{label} -> model.ifc")
                     else:
-                        cwd_now = os.path.dirname(p) or "/app"
                         found_ifc = []
-                        for root_chk in (cwd_now, os.path.dirname(cwd_now)):
-                            if root_chk and os.path.isdir(root_chk):
-                                for fn in os.listdir(root_chk):
-                                    fp = os.path.join(root_chk, fn)
-                                    if fn.lower().endswith(".ifc") and os.path.isfile(fp) and os.path.getsize(fp) > 0:
-                                        found_ifc.append(fp)
+                        if os.path.isdir(cwd_now):
+                            for fn in sorted(os.listdir(cwd_now)):
+                                if fn.lower().endswith(".ifc"):
+                                    fp = os.path.join(cwd_now, fn)
+                                    if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                                        try:
+                                            st_i = os.lstat(fp)
+                                            cur_sig = (int(st_i.st_size), int(getattr(st_i, "st_mtime_ns", int(st_i.st_mtime * 1e9))))
+                                        except OSError:
+                                            continue
+                                        if pre_ifcs.get(fp) != cur_sig:
+                                            found_ifc.append(fp)
                         if found_ifc:
                             for fp in found_ifc[:2]:
                                 _check_one(fp, f"{label} -> {os.path.basename(fp)}")
                         else:
                             issues.append(
-                                f"Deliverable script {label} exited 0 without writing an IFC to sys.argv[1] or sibling output folder."
+                                f"Deliverable script {label} exited 0 without writing a fresh/updated IFC to sys.argv[1] or sibling output folder."
                             )
             except subprocess.TimeoutExpired:
-                pass
+                issues.append(
+                    f"Deliverable script {label} execution check timed out after 10s (status: unchecked); verify runtime and outputs via bash."
+                )
             except Exception as exc:
                 issues.append(f"Deliverable script {label} execution check error: {exc}")
             finally:
@@ -600,7 +619,7 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
     """Parse PE review response into `(passed, issue_lines)` handling Markdown prefixes cleanly."""
     clean = (text or "").strip()
     if not clean:
-        return True, []
+        return False, ["PE reviewer returned an empty verdict; verify deliverables explicitly and output PASS or FAIL."]
     first_line = clean.splitlines()[0].strip()
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?PASS\b", first_line, flags=re.IGNORECASE):
         return True, []
@@ -635,22 +654,38 @@ async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -
 
 
 async def backup_deliverables(session: taskbridge.Session, paths: list[str], timeout_sec: int = 20) -> list[str]:
-    """Snapshot changed deliverables to `/tmp/_ple_backup` before worker repair rounds."""
-    valid = [p for p in paths if p.startswith("/")][:40]
+    """Snapshot changed deliverables to `/tmp/_ple_backup`, preserving the first valid backup per path."""
+    valid = [p for p in paths if isinstance(p, str) and (p.startswith("/") or (len(p) > 2 and p[1:3] in (":\\", ":/")))][:40]
     if not valid:
         return []
     script = (
         "import json, os, shutil, sys\n"
         "dst = '/tmp/_ple_backup'\n"
         "os.makedirs(dst, exist_ok=True)\n"
+        "idx_p = os.path.join(dst, 'index.json')\n"
+        "existing = {}\n"
+        "if os.path.isfile(idx_p):\n"
+        "    try: existing = json.load(open(idx_p, 'r'))\n"
+        "    except Exception: existing = {}\n"
+        "next_slot = max([int(v) for v in existing.values()] + [-1]) + 1\n"
         "copied = []\n"
-        "for i, p in enumerate(json.loads(sys.argv[1])):\n"
-        "    if os.path.isfile(p):\n"
-        "        meta_p = os.path.join(dst, f'{i}.path')\n"
-        "        data_p = os.path.join(dst, f'{i}.bin')\n"
-        "        shutil.copy2(p, data_p)\n"
-        "        with open(meta_p, 'w') as f: f.write(p)\n"
-        "        copied.append(p)\n"
+        "for p in json.loads(sys.argv[1]):\n"
+        "    if not os.path.isfile(p) or os.path.getsize(p) == 0:\n"
+        "        continue\n"
+        "    if p in existing:\n"
+        "        bak_old = os.path.join(dst, f'{existing[p]}.bin')\n"
+        "        if os.path.isfile(bak_old) and os.path.getsize(bak_old) > 0:\n"
+        "            continue\n"
+        "    slot = existing.get(p, next_slot)\n"
+        "    if slot == next_slot:\n"
+        "        next_slot += 1\n"
+        "    meta_p = os.path.join(dst, f'{slot}.path')\n"
+        "    data_p = os.path.join(dst, f'{slot}.bin')\n"
+        "    shutil.copy2(p, data_p)\n"
+        "    with open(meta_p, 'w') as f: f.write(p)\n"
+        "    existing[p] = slot\n"
+        "    copied.append(p)\n"
+        "with open(idx_p, 'w') as f: json.dump(existing, f)\n"
         "print(json.dumps(copied))\n"
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(valid))}"
@@ -752,7 +787,17 @@ async def run_layer1_audit(
                 parsed = parse_last_json(exec_output(res), dict)
                 issues.extend(parsed.get("issues") or [])
             except Exception as exc:
-                issues.append(f"L1 audit parse warning: {exc}")
+                issues.append(f"L1 audit parse warning (status: unchecked): {exc}")
+        elif res.get("timed_out"):
+            issues.append(
+                f"Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
+                "verify deliverables directly via bash before finishing."
+            )
+        else:
+            issues.append(
+                f"Layer 1 deliverable audit failed to execute (exit_code={res.get('exit_code')}, status: unchecked); "
+                "verify deliverables directly via bash before finishing."
+            )
 
     if ledger is not None:
         for fail_fact in ledger.unresolved_hard_constraints():

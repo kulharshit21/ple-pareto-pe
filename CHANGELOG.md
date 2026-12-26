@@ -1,51 +1,53 @@
 # Changelog
 
-Short record of verified harness changes from the initial prototype through Wave 29. Only entries backed by offline tests or Harbor dev runs are listed.
+Verified harness changes from the initial prototype through Wave 32. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
 
-## Wave 31 (Pre-submit red-team fixes)
-- Raised httpx read timeout from `300s` to `1200s` and clamped `_stream_chat_once()` with `asyncio.wait_for()` so silent `gemini-4-neon` `xhigh` thinking turns are not killed prematurely (`docs/models.md`).
-- Rejected/retried SSE streams that end without `finish_reason`, restoring `session.final_message` so partial turns are never passed to Layer 1 or appended to history.
-- Hardened numeric tool-argument parsing (`exec_timeout`, `read_file`, `view_image`, `view_pdf`) against non-numeric strings (`"300s"`, `""`).
-- Enforced `PLE_MAX_TOTAL_TOKENS` (`94M`) inside Layer 2 PE review (before entry, each PE turn, and before the forced verdict).
-- Blocked `use_responses_api` fallback on `gemini` and `claude` models, removed synthetic `extra_fields` injection on tool calls, prevented duplicate streamed function-name concatenation (`"bashbash"`), added `reasoning_content` strip fallback in `remedy()`, and merged consecutive `user` messages before API calls.
-- Removed forbidden `bash` mention from the PE rejection prompt, softened L1 IFC script checking to validate sibling `.ifc` files instead of strictly requiring `sys.argv[1]`, and generalized prompt wording (`row N` / boundary physics).
-- Added `test_wave31_finish_reason_safe_args_merge_and_gemini_no_responses` (`19/19` tests).
+## Wave 32 (Independent audit hardening)
+- Added `safe_bounded_int()` in `tools/__init__.py` rejecting booleans, `NaN`/`Inf`, extreme exponents (`OverflowError`), and invalid types across `exec_timeout()`, `read_file`, `view_image`, and `view_pdf`, plus non-string guards on `mcp_find`.
+- Flagged ambiguous SSE continuations (`index=None`, no `id`, empty function name across multiple open null-index slots) inside `_DeltaAccumulator` so `_stream_chat_once()` retries cleanly instead of splicing arguments onto the wrong tool call.
+- Discarded `finish_reason="length"` tool-call batches before execution in both worker and Layer 2 loops so truncated side effects never run.
+- Enforced central `PLE_MAX_TOTAL_TOKENS` (`94M`) preflight inside `complete()` before every API call (including compaction summaries and retries), catching `_TokenBudgetReached` cleanly in `compact()`, PE review, and `solve()`, and emitting `verdict=SKIPPED` when Layer 2 exits on budget/time margin.
+- Enforced exact `allowed_tools` allowlist at dispatch inside read-only Layer 2 (`run_tool`), and counted `pe_read_calls` only on successful allowed inspection calls.
+- Fixed `tools/pe_gate.py`: `parse_pe_verdict("")` returns `False` instead of silent `PASS`; Layer 1 timeouts/nonzero exit codes report `status: unchecked` instead of returning clean `(True, [])`; archive-member guard checks `"!/"` instead of `"!"` so paths containing `!` still run; IFC entrypoint verification inspects only new/modified `.ifc` files inside the script directory (never stale parent inputs); `backup_deliverables()` keeps the first valid snapshot per path across repeat repair rounds.
+- Fixed `SANDBOX_PROMPT_NOTE` keyword typo (`X_km` -> `x_ohm_per_km`) matching `voltage_drop_pct`.
+- Updated `benchmarks/summary_metrics.json`, `README.md`, and `assets/*.png` with full statistical and confound disclosures (coverage `p = 0.0215` vs. mean Wilcoxon `p = 0.7086`, 14 baseline 429 error endings, `c=1` baseline flag, `24` usable / `5` empty exports, Dec 21 staff date, locked `761530` rounding). Added regression tests (`20/20` passing).
 
-## Wave 30 (Stage-2 host confirmation)
-- Following Kaggle Staff confirmation (Dec 23, 2026) that Stage 2 defaults `gemini-4-neon` and `gemini-4-hydrogen` to `xhigh` automatically, updated `build_chat_kwargs()` in `harness.py` to omit `reasoning_effort` when `effort_override == "DEFAULT"` on `gemini-4` models (while keeping explicit overrides like `"medium"` after repeated length cutoffs and keeping `gemini-3` at `"high"`).
-- Following confirmation of the 100M total token cap per task (input + output combined) plus 6-hour wall-clock limit, added `PLE_MAX_TOTAL_TOKENS=94000000` tracking across worker, compaction, and reviewer calls (85% save warning, 100% clean `token_budget` wrap-up with zero-byte restore). On our 29-task runs, `baseline0_nim_29` peaked at 77.85M tokens while `nim_8b5e_29` peaked at 15.38M (6.5x below the cap).
-- Added `test_token_budget_accumulation_and_stop` and updated `test_model_parameter_constraints` (18/18 tests).
+## Wave 31 (`5df9349`, pre-submit red-team fixes)
+- Raised httpx read timeout from `300s` to `1200s` and clamped `_stream_chat_once()` with `asyncio.wait_for()` for long `gemini-4-neon` `xhigh` thinking turns.
+- Retried SSE streams ending without `finish_reason`, restoring `session.final_message`.
+- Guarded non-numeric strings (`"300s"`, `""`) in numeric tool arguments.
+- Checked `PLE_MAX_TOTAL_TOKENS` (`94M`) at Layer 2 entry, each PE turn, and forced verdict.
+- Blocked `use_responses_api` fallback on `gemini` and `claude`, dropped synthetic `extra_fields`, stopped duplicate streamed function-name concatenation (`"bashbash"`), added `reasoning_content` strip fallback in `remedy()`, and merged consecutive `user` messages.
+- Removed `bash` mention from the PE rejection prompt, allowed sibling `.ifc` checks, and generalized prompt phrasing. (`19/19` tests, CI run `51231646668`.)
+
+## Wave 30 (`c0dfefe`, Stage-2 host confirmation)
+- Following Kaggle Staff confirmation (`770166#3573796`, Dec 21, 2026 UTC) that Stage 2 defaults `gemini-4-neon` and `gemini-4-hydrogen` to `xhigh` automatically, updated `build_chat_kwargs()` to omit `reasoning_effort` when `effort_override == "DEFAULT"` on `gemini-4` models (while keeping explicit overrides such as `"medium"` after repeated length cutoffs and keeping `gemini-3` at `"high"`).
+- Added `PLE_MAX_TOTAL_TOKENS=94000000` tracking across worker, compaction, and reviewer calls beneath the 100M combined token cap (85% save warning, `token_budget` wrap-up with zero-byte restore). On the 29-task 120B runs, peak combined input+output tokens were `77.85M` (`baseline0_nim_29`, `76.23M` input) vs. `15.38M` (`nim_8b5e_29`, `14.81M` input).
 
 ## Wave 29 (`5a5fb1f`)
-- Added persistent HTTP 500/502/503 content-safety fallback in `harness.py`: after one transient retry on `"content safety"` / `"safety screening"` errors, strips live images and continues in text mode (`vision_runtime_disabled=True`) instead of aborting the task.
-- Verified on `nim_w29_qwen4_35b_strat8` (7/8 tasks before NIM per-model 429 limit): 0 image/422/503 crashes, 47 `obs_mask` events, 0 compactions, `landscape-sheet-revision` 0.8961 (up from 0.7792 in Wave 25), and 0 EXPRESS errors with 6 clashes each on both `data-hall` tasks.
+- Added persistent HTTP 500/502/503 content-safety fallback: after one transient retry on `"content safety"` / `"safety screening"` errors, strips live images and continues in text mode.
+- Tested on `nim_w29_qwen4_35b_strat8` (7/8 attempted before NIM per-model 429 limits; `0.1988` mean on 7, `0.1739` across 8 listed): `landscape-sheet-revision` hit `0.8961` (up from `0.7792` in Wave 25), 47 `obs_mask` events, and both `data-hall` tasks advanced to clash scoring (`6` clashes each) but still failed both `gate_1_no_hard_clash` and `gate_2_connectivity` (`2` and `4` unreachable consumers).
 
 ## Wave 28 (`877f9cb`)
-- Lowered `_append_images_hysteresis` cap from 9 (worker) / 14 (PE) down to 6 live images (`2x` hysteresis down to 3) so providers enforcing an 8-image prompt limit do not reject calls.
-- Added `_parse_image_limit_from_error` and streamed image-error backoff in `remedy()` so vision stays enabled when more than one image is live.
+- Lowered live-image hysteresis cap to 6 images (batch-pruned to 3) and added `_parse_image_limit_from_error` backoff in `remedy()`.
 
 ## Wave 27 (`37968f9`)
-- Added world-meter equipment-to-MEP proximity check (`> 2.5 m`) to `tools/pe_gate.py` Layer 1 after a `data-hall-mep-routing` run passed clash checks with 0 clashes but failed `ERR_CONNECTIVITY`.
-- Added `IfcApplication.UR2` / `IfcDotProduct` schema hints and a 0.94 turn-budget save alert.
-- Evaluated `nemotron-3-ultra-550b-a55b` (`0.2569` on `strat8`, 0 crashes) and `gemini-3.5-flash-lite` (`0.0535` on `strat8`; L1 caught 2 and 4 unreached CRAH units).
+- Added world-meter equipment-to-MEP proximity check (`> 2.5 m`) in `tools/pe_gate.py` Layer 1, plus `IfcApplication.UR2` / `IfcDotProduct` hints and a 0.94 turn-budget alert.
+- Ran `nvidia/nemotron-3-ultra-550b-a55b` (`0.2569` on `strat8`, 0 runner exits) and `gemini-3.5-flash-lite` (`0.0535` on `strat8`, 2 runner exits).
 
 ## Wave 26 (`091497b`)
-- Added HTTP 422 content-safety image stripping in `remedy()` and non-ASCII tool argument sanitization for providers that reject CAD PNGs.
+- Added HTTP 422 content-safety image stripping in `remedy()` and non-ASCII tool-text sanitization.
 
 ## Wave 22 to Wave 25
-- Added `certifi` to `requirements.txt` for clean TLS verification inside the minimal serve container.
-- Added `ifcopenshell.validate(..., express_rules=True)` checks in Layer 1, cutting `data-hall-mep-routing-offset` from 543 turns and 2,181 EXPRESS errors to 141 turns and 0 EXPRESS errors (8.07M input tokens at 88.2% cache).
-- Fixed deliverable `.py` scripts importing `/tmp/_ple_runtime/eng_helpers.py` by banning that import in Layer 1.
-- Added pure-stdlib XML extraction for `.docx`, `.xlsx`, and `.pptx` files in `tools/sandbox.py` so the read-only reviewer reads text instead of raw zip bytes.
-- Re-running `solar-supplemental-review` on Nemotron 120B (`nim_w25_fixcheck`) reached 0.9351 (vs. 0.9221 baseline, after an earlier pre-w25 crash gave 0.0 in `nim_8b5e_29`).
+- Added `certifi` to `requirements.txt` for TLS verification in the minimal serve container.
+- Added `ifcopenshell.validate(..., express_rules=True)` to Layer 1, banned `eng_helpers` imports inside deliverable `.py` scripts, and added pure-stdlib XML extraction for `.docx`, `.xlsx`, and `.pptx`.
+- Separate 5-task check (`nim_w25_fixcheck`) hit `0.9351` on `solar-supplemental-review` (`0.1898` mean over 5 vs. `0.0000` in `nim_8b5e_29`), while `data-hall-mep-routing` had 0 clashes yet failed `ERR_CONNECTIVITY`.
 
 ## Wave 18 to Wave 21
-- Full 29-task paired evaluation on `nvidia/nemotron-3.5-super-vl-120b-a12b`: `nim_8b5e_29` reached 0.14522 mean (+21.1% vs. 0.11995 `baseline0_nim_29`), 18/29 tasks > 0 (vs. 10/29, exact two-sided McNemar `p = 0.0215`), 0 error exits (vs. 5), and 51.5% fewer input tokens (7.14M vs. 14.74M).
-- Completed 7-stage single-flag ablation sweep on local `Qwen3-8B-AWQ` across all 29 tasks (`w21` vs. `baseline0`, `-manifest`, `-pegate`, `-vision`, `-ledger`, `-sandbox`).
+- Full 29-task paired sweep on `nvidia/nemotron-3.5-super-vl-120b-a12b`: `nim_8b5e_29` (`w18`, 9 retry waits in `8b5e1ca`) reached `0.14522` mean (vs. `0.11995` `baseline0_nim_29`, `c=1`), `18/29 > 0` (vs. `10/29`, exact McNemar `p = 0.0215`, Wilcoxon `p = 0.7086`), `0` runner exits (vs. `5`), `51.5%` fewer input tokens (`7.14M` vs. `14.74M`), and `+10.1%` avg wall time (`5,680s` vs. `5,159s`).
+- Completed 7-stage flag sweep on local `Qwen3-8B-AWQ` (`29/29` each; `no_ledger` disabled both ledger and observation masking, `no_vision` ran on non-VL weights).
 
 ## Early fixes (Waves 1 to 17)
-- Keyed OpenAI-compatible SSE `_DeltaAccumulator` by `call_id` to stop parallel tool-call collisions when Gemini 3/4 emits `"index": null`.
-- Replaced assumed `Session.exec()` `"ok"` field with `exec_succeeded()`, `exec_output()`, and reverse-line `parse_last_json()` matching `taskbridge.py`.
-- Scoped `tools/manifest.py` strictly to `os.getcwd()` so deliverables do not drift into `/app/output/`.
-- Replaced greedy 1,200-char observation masking (54% cache, 76 resets) with 8,000-char batched masking, a 3-turn debug shield, and a +10,000-token cooldown.
-- Added bounded Round-2 PE confirmation (`PLE_MAX_PE_REVIEWS=2`, `PLE_MAX_L1_RETRIES=3`), turn-budget nudges, and loop breaking (3/5/8).
+- Keyed SSE `_DeltaAccumulator` by `call_id` to stop parallel tool-call collisions when Gemini 3/4 emits `"index": null`.
+- Matched `taskbridge.Session.exec()` schema (`exec_succeeded()`, `exec_output()`, reverse-line `parse_last_json()`).
+- Scoped `tools/manifest.py` to `cwd`, added 8,000-char batched observation masking with a 3-turn debug shield and +10,000-token cooldown, bounded PE review rounds (`PLE_MAX_PE_REVIEWS=2`, `PLE_MAX_L1_RETRIES=3`), turn-budget nudges, and loop breaking (`3/5/8`).
