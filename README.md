@@ -46,7 +46,7 @@ Every model ran with zero task-specific branching using `os.environ["MODEL_NAME"
 Exploratory confound checks on `baseline0_nim_29 -> nim_8b5e_29`:
 - Coverage `> 0`: `+9 / -1`, exact two-sided McNemar `p = 0.0215`.
 - Mean score: `+0.0253` (`+21.1%`), exact Wilcoxon `W = 85`, `p = 0.7086`, 95% paired bootstrap CI `-0.0762 to +0.1270`.
-- On `baseline0`'s 13 normal completions, mean went `0.2676 -> 0.1362`. On its 24 runner-OK tasks, mean delta was `-0.0281`.
+- On `baseline0`'s 13 normal completions, mean went `0.2676 -> 0.1362`. On its 24 runner-OK tasks, mean delta was `-0.0281`. Of 9 tasks positive in both runs, 8 scored lower (`lv-cable-sizing` alone rose `0.0301 -> 0.0421`).
 - Domain means (`baseline0 -> w18`): Civil (`n=9`) `0.1180 -> 0.1983`, Electrical (`n=9`) `0.1489 -> 0.1683` (`solar-supplemental-review` fell `0.9221 -> 0.0000` on a 429; a separate 5-task `nim_w25_fixcheck` run hit `0.9351`), Mechanical (`n=7`) `0.1537 -> 0.1151`, Structural (`n=4`) `0.0000 -> 0.0265`. Reweighting 120B dev domain means to the hidden discipline mix (`9C / 18E / 23M / 6S`) gives `0.1300 -> 0.1361`, slightly below the `0.138` hidden reference.
 - Peak tokens: `baseline0` peaked at `76.23M` input / `77.85M` combined `in+out`; `nim_8b5e_29` peaked at `14.81M` input / `15.38M` combined.
 - Zero-score end reasons in `nim_8b5e_29` (`11` total): `5 max_turns`, `3 completed`, `2 l1_max_retries`, `1 error`.
@@ -79,7 +79,7 @@ These translate existing 120B traffic; no matched Neon or Hydrogen dev trial ran
 | `nim_w27_ultra550_strat8` | `nvidia/nemotron-3-ultra-550b-a55b` | 8/8 | 0.25690 | 5/8 | 6.82M / 86.7% | 2,459s | 0 exits; 2 `max_turns` |
 | `nim_w28_minimax_strat8` | `minimaxai/minimax-m3.1-flash` | 8/8 | 0.27892 | 3/8 | 1.56M / 82.2% | 1,751s | 7/8 tasks hit NIM 503 exits |
 | `nim_qwen4_35b_w25_strat8` | `qwen/qwen4-35b-a3b` | 8/8 | 0.37409 | 6/8 | 3.54M / 76.3% | 1,619s | 0 runner exits; 5 error tails |
-| `nim_w29_qwen4_35b_strat8` | `qwen/qwen4-35b-a3b` | 7/8** | 0.19876 | 2/7 | 3.94M / 80.0% | 3,318s | `landscape` 0.8961; both halls failed G1 & G2 |
+| `nim_w29_qwen4_35b_strat8` | `qwen/qwen4-35b-a3b` | 7/8** | 0.19876 | 2/7 | 3.94M / 80.0% | 3,318s | `landscape` 0.8961; `offset` 6 clashes/3.46%/4 unreached, `ordinary` 6/4.21%/2 unreached |
 
 *\*Harbor `results.json` omits vLLM cached-token counts on the local 8B runs.*
 *\*\*Stopped before task 8 after NIM 429 limits on tasks 5-7 (`0.17391` across 8 listed). For reference on `strat8`, `baseline0_nim_29` scored `0.21239` (`3/8`, 23.23M in) and `nim_8b5e_29` scored `0.17264` (`3/8`, 6.75M in).*
@@ -100,7 +100,7 @@ Every binary comparison in this sweep has `p >= 0.375`. Note that `no_ledger` di
 
 ## Verification
 
-Run the 20 offline unit, protocol, and Wave 32 regression tests (no Docker or API keys needed):
+Run the 21 offline unit, protocol, and Wave 32-33 regression tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
@@ -117,9 +117,9 @@ uv run python -m kit check ../ple-pareto-pe --cancel-test
 
 ## Fair-play and artifact provenance
 
-- `submission.yaml` declares `google-cloud/gemini-4-neon` for Stage 2. On `gemini-4`, `harness.py` omits `reasoning_effort` when `effort_override == "DEFAULT"` so the gateway applies its confirmed native `xhigh` default (`770166#3573796`, Dec 21, 2026 UTC). Wave 31-32 hardening adds a `1200s` read timeout, `asyncio.wait_for()`, `finish_reason` and ambiguous `index=None` SSE retry, length-truncated tool-batch discard, `allowed_tools` enforcement in read-only Layer 2, finite bounded numeric parsing, non-empty PE verdict checks, L1 `unchecked` timeout reporting, fresh-only IFC checks, and central `PLE_MAX_TOTAL_TOKENS=94000000` preflight beneath the 100M cap.
+- `submission.yaml` declares `google-cloud/gemini-4-neon` for Stage 2. On `gemini-4`, `harness.py` omits `reasoning_effort` when `effort_override == "DEFAULT"` so the gateway applies its confirmed native `xhigh` default (`770166#3573796`, Dec 21, 2026 UTC). Wave 31-33 hardening adds a `1200s` read timeout, `asyncio.wait_for()`, `finish_reason` and ambiguous `index=None` SSE retry, discarding `finish_reason="length"` turns before history append (never leaving unanswered `tool_calls`), central `PLE_MAX_TOTAL_TOKENS=94000000` preflight with no `wrapup` bypass, `allowed_tools` enforcement in read-only Layer 2, finite bounded numeric and crop-box parsing, anchored non-empty PE verdicts, L1 retry-once `[L1_UNCHECKED]` handling, unique-temp fresh-only IFC checks, and first-valid backup preservation.
 - Zero task-ID branching, zero hardcoded outputs, zero hosted search/code-execution tools, and zero runtime reads of `assets/`, `benchmarks/`, or `artifacts/`.
-- **`artifacts/` provenance (per `761330#3567268`, `767407#3573722`, and `770166#3573796` on Dec 21, 2026 UTC):** `artifacts/` holds all 29 unmodified `eval/run.py` exports from `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`, `manifest.json` commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, which is not in public refs; `21/22` files match public `8b5e1ca`). `trajectory.json` files were cleanly removed (`584` task files / `107.81 MiB`; `587` total / `107.91 MiB` incl. root metadata). `kit artifacts` exits `0`: **24 usable, 5 empty** (`foundation-strategy`, `data-hall-device-takeoff`, `division-26-specifications`, `wind-diaphragm-shear`, `roof-deck-design`).
+- **`artifacts/` provenance (per `761330#3567268` on Dec 10, `767407#3573722` and `770166#3573796` on Dec 21, 2026 UTC):** `artifacts/` holds all 29 unmodified `eval/run.py` exports from `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`, `manifest.json` commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, which is not in public refs; `21/22` files match public `8b5e1ca`). `trajectory.json` files were cleanly removed (`584` task files / `107.81 MiB`; `587` total / `107.91 MiB` incl. root metadata). `kit artifacts` exits `0`: **24 usable, 5 empty** (`foundation-strategy`, `data-hall-device-takeoff`, `division-26-specifications`, `wind-diaphragm-shear`, `roof-deck-design`).
 - **App-fixture disclosure:** No personal Kaggle or API keys exist in this repository. An automated scan and `kit/check.py` `key_lines` flagged two distinct PEM private-key blocks inside four exported `.apps_data/wiki_js/wiki_dump.sql` snapshots (plus hash-like/DB fixtures inside `.apps_data/`). They remain untouched pending private host guidance under Rule B.4(b).
 
 ## Repository layout
@@ -131,7 +131,7 @@ harness.py                # EngineeringAgent loop, SSE recovery, compaction, L2 
 taskbridge.py             # Official protocol bridge copied verbatim from google-research/ple
 requirements.txt          # Pinned minimal deps: openai, websockets, pillow, certifi
 tools/                    # Task-side manifest, ledger, vision, sandbox, and PE gate modules
-tests/                    # 20 offline unit, protocol, and Wave 32 regression tests
+tests/                    # 21 offline unit, protocol, and Wave 32-33 regression tests
 assets/                   # Cover, thumbnail, and Figures 1-3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (no task prompts or files)
 artifacts/                # 29/29 unmodified exports from nim_8b5e_29 (24 usable, 5 empty)

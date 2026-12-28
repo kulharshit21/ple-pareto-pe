@@ -976,6 +976,123 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave33_length_turn_discarded_strict_history_and_no_wrapup_bypass(self) -> None:
+        def _assert_valid_tool_history(msgs: list[dict[str, object]]) -> None:
+            i = 0
+            while i < len(msgs):
+                m = msgs[i]
+                tcs = m.get("tool_calls") if m.get("role") == "assistant" else None
+                if tcs:
+                    expected_ids = [tc["id"] for tc in tcs]  # type: ignore[index]
+                    got_ids = []
+                    j = i + 1
+                    while j < len(msgs) and msgs[j].get("role") == "tool":
+                        got_ids.append(msgs[j].get("tool_call_id"))
+                        j += 1
+                    self.assertEqual(got_ids, expected_ids, f"dangling tool_calls at msg {i}: {msgs}")
+                    i = j
+                else:
+                    i += 1
+
+        async def _run() -> None:
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon", base_url="http://localhost", api_key="k",
+                enable_manifest=False, enable_ledger=False, enable_vision=False, enable_sandbox=False,
+                enable_pe_mode="0", enable_cache=True, enable_obs_mask=False, max_pe_reviews=0,
+                max_l1_retries=0, max_worker_turns=6, pe_max_turns=4, tool_result_chars=1000,
+                keep_recent_results=2, max_images=2, finish_margin_sec=10, pe_cutoff_sec=10,
+            )
+            # 1) Worker discards length-cut tool_calls AND text-only turns without polluting history or final_message
+            sess_w = _FakeSession()
+            sess_w.final_message = "PRIOR_SAFE"
+            ag_w = harness.EngineeringAgent(sess_w, cfg, client=object())  # type: ignore[arg-type]
+            w_calls = {"n": 0, "ran": 0}
+
+            async def _w_complete(messages, tools, *, role_label="worker", update_final=True):
+                _assert_valid_tool_history(messages)
+                w_calls["n"] += 1
+                if w_calls["n"] == 1:
+                    sess_w.final_message = "HALF_PARTIAL_STREAM"
+                    return harness.LLMReply(
+                        content="partial tool turn",
+                        finish_reason="length",
+                        tool_calls=[{"id": "tc_len_1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"x'}}],
+                    )
+                if w_calls["n"] == 2:
+                    sess_w.final_message = "HALF_TEXT_STREAM"
+                    return harness.LLMReply(content="truncated text", finish_reason="length")
+                self.assertEqual(sess_w.final_message, "PRIOR_SAFE")
+                self.assertEqual(ag_w.effort_override, "medium")
+                return harness.LLMReply(content="CLEAN_FINAL", finish_reason="stop")
+
+            async def _w_tool(name, raw_args, **kwargs):
+                w_calls["ran"] += 1
+                return '{"ok": true}', None
+
+            ag_w.complete = _w_complete  # type: ignore[method-assign]
+            ag_w.run_tool = _w_tool  # type: ignore[method-assign]
+            out_w = await ag_w.solve()
+            self.assertEqual(w_calls["ran"], 0)
+            self.assertEqual(w_calls["n"], 3)
+            self.assertEqual(out_w, "CLEAN_FINAL")
+
+            # 2) PE reviewer discards length-cut tool_calls AND truncated text-only PASS
+            sess_p = _FakeSession()
+            ag_p = harness.EngineeringAgent(sess_p, cfg, client=object())  # type: ignore[arg-type]
+            p_calls = {"n": 0}
+
+            async def _p_complete(messages, tools, *, role_label="pe", update_final=False):
+                _assert_valid_tool_history(messages)
+                p_calls["n"] += 1
+                if p_calls["n"] == 1:
+                    return harness.LLMReply(
+                        content="partial",
+                        finish_reason="length",
+                        tool_calls=[{"id": "pe_len_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a'}}],
+                    )
+                if p_calls["n"] == 2:
+                    return harness.LLMReply(content="PASS", finish_reason="length")
+                if p_calls["n"] == 3:
+                    return harness.LLMReply(content="FAIL:\n1. Real defect found cleanly", finish_reason="stop")
+                raise AssertionError("unexpected extra PE turn")
+
+            ag_p.complete = _p_complete  # type: ignore[method-assign]
+            pe_ok, pe_issues = await ag_p._run_layer2_pe_review("Check task", ["/app/out.md"], "summary")
+            self.assertFalse(pe_ok)
+            self.assertEqual(p_calls["n"], 3)
+            self.assertIn("Real defect", " ".join(pe_issues))
+
+            # 3) Forced text-only verdict truncated at length marks SKIPPED (never silent PASS)
+            ag_pf = harness.EngineeringAgent(
+                _FakeSession(),
+                harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": 1}),
+                client=object(),  # type: ignore[arg-type]
+            )
+            pf_n = {"n": 0}
+
+            async def _pf_complete(messages, tools, *, role_label="pe", update_final=False):
+                _assert_valid_tool_history(messages)
+                pf_n["n"] += 1
+                if pf_n["n"] == 1:
+                    return harness.LLMReply(
+                        content="partial",
+                        finish_reason="length",
+                        tool_calls=[{"id": "pf_1", "type": "function", "function": {"name": "read_file", "arguments": "{"}}],
+                    )
+                return harness.LLMReply(content="PASS", finish_reason="length")
+
+            ag_pf.complete = _pf_complete  # type: ignore[method-assign]
+            await ag_pf._run_layer2_pe_review("Check task", ["/app/out.md"], "summary")
+            self.assertTrue(ag_pf._last_pe_skipped)
+
+            # 4) Central 94M preflight has NO role_label="wrapup" bypass
+            ag_b = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+            ag_b.cum_total_tokens = ag_b.max_total_tokens
+            with self.assertRaises(harness._TokenBudgetReached):
+                await ag_b.complete([{"role": "user", "content": "u"}], None, role_label="wrapup")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

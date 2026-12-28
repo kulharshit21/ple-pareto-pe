@@ -897,6 +897,58 @@ class TestToolsAndGates(unittest.TestCase):
                         finally:
                             _shutil.rmtree(bak_dir, ignore_errors=True)
 
+                    # Wave 33: strict first-line verdict anchoring
+                    for bad_pass in ("PASS/FAIL", "PASS with issues", "PASS\nFAIL: missing load table"):
+                        self.assertFalse(pe_gate.parse_pe_verdict(bad_pass)[0], msg=bad_pass)
+                    for good_pass in ("PASS", "**PASS**", "Verdict: **PASS**", "pass."):
+                        self.assertTrue(pe_gate.parse_pe_verdict(good_pass)[0], msg=good_pass)
+
+                    # Wave 33: validate_box rejects null / bool / non-finite / overflow coordinates
+                    for bad_box in ([None, 0, 1, 1], [True, 0, 1, 1], ["1e400", 0, 1, 1], [10**400, 0, 1, 1], [float("nan"), 0, 1, 1]):
+                        with self.assertRaises(ValueError):
+                            vision.validate_box(bad_box)
+
+                    # Wave 33: L1 timeout retries once, marks [L1_UNCHECKED], and does NOT burn worker l1_retries
+                    class _RetryCountTimeoutSess:
+                        def __init__(self, d: Path) -> None:
+                            self.d = d
+                            self.l1_calls = 0
+                            self.instruction = "Write output/memo.md"
+                            self.mcp_servers: list[dict] = []
+                            self.workdir = str(d)
+                            self.final_message = ""
+
+                        def time_left(self) -> float:
+                            return 600.0
+
+                        async def log(self, msg: str) -> None:
+                            return None
+
+                        async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                            if "err_tokens" in cmd:
+                                self.l1_calls += 1
+                                return {"exit_code": 137, "output": "", "timed_out": True}
+                            return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": [str(self.d / "output" / "memo.md")]})}
+
+                    rs = _RetryCountTimeoutSess(empty_sess.tmp_dir)
+                    r_ok, r_issues, _ = await pe_gate.run_layer1_audit(rs, {}, None, workdir=str(empty_sess.tmp_dir))  # type: ignore[arg-type]
+                    self.assertFalse(r_ok)
+                    self.assertEqual(rs.l1_calls, 2)
+                    self.assertTrue(all(it.startswith("[L1_UNCHECKED]") for it in r_issues))
+
+                    # Verify solve() does NOT order file rewrites when all L1 issues are [L1_UNCHECKED]
+                    unch_cfg = harness.HarnessConfig(**{**pe_cfg.__dict__, "enable_pe_mode": "2", "max_l1_retries": 3, "max_worker_turns": 6})
+                    ag_unch = harness.EngineeringAgent(rs, unch_cfg, client=object())  # type: ignore[arg-type]
+                    ag_unch_turns = {"n": 0}
+
+                    async def _unch_complete(messages, tools, *, role_label="worker", update_final=True):
+                        ag_unch_turns["n"] += 1
+                        return harness.LLMReply(content="Finished report.", finish_reason="stop")
+
+                    ag_unch.complete = _unch_complete  # type: ignore[method-assign]
+                    await ag_unch.solve()
+                    self.assertEqual(ag_unch_turns["n"], 1)
+
         asyncio.run(_run())
 
 

@@ -533,7 +533,7 @@ def build_chat_kwargs(
     elif kind == "gemini":
         mt = min(max_tokens_cap or 65_536, 65_536)
         kwargs["max_completion_tokens" if not use_legacy_max_tokens else "max_tokens"] = mt
-        # Host confirmed (Dec 23, 2026) Stage 2 defaults Gemini 4 Neon/Hydrogen to xhigh when omitted.
+        # Host confirmed (770166#3573796, Dec 21, 2026 UTC) Stage 2 defaults Gemini 4 Neon/Hydrogen to xhigh when omitted.
         # Omit reasoning_effort on DEFAULT for gemini-4 (never send MAX or thinkingBudget); honor explicit overrides.
         if effort_override == "DEFAULT" and "gemini-4" in model.lower():
             pass
@@ -1238,7 +1238,7 @@ class EngineeringAgent:
             usable = self.usable_time_left()
             if usable is not None and usable <= 1.0 and role_label != "wrapup":
                 raise TimeoutError("Deadline margin reached before LLM call")
-            if self.cum_total_tokens >= self.max_total_tokens and role_label != "wrapup":
+            if self.cum_total_tokens >= self.max_total_tokens:
                 raise _TokenBudgetReached(
                     f"Combined token budget reached ({self.cum_total_tokens}/{self.max_total_tokens})"
                 )
@@ -1835,6 +1835,16 @@ class EngineeringAgent:
                 cached_tok=reply.cache_read_tokens,
                 tools=",".join((t.get("function") or {}).get("name", "") for t in reply.tool_calls) or "none",
             )
+            if reply.finish_reason == "length":
+                # Discard truncated assistant turn (never append unanswered tool_calls or parse cut-off PASS).
+                pe_msgs.append({
+                    "role": "user",
+                    "content": (
+                        "Previous reviewer output hit the token length ceiling and was discarded. "
+                        "Reissue a concise inspection call or your final `PASS`/`FAIL:` verdict."
+                    ),
+                })
+                continue
             pe_msgs.append(reply.to_assistant_message())
             if not reply.tool_calls:
                 verdict_pass, verdict_issues = parse_pe_verdict(reply.content)
@@ -1857,16 +1867,6 @@ class EngineeringAgent:
                     })
                     continue
                 return verdict_pass, verdict_issues
-
-            if reply.finish_reason == "length":
-                pe_msgs.append({
-                    "role": "user",
-                    "content": (
-                        "Previous tool call batch hit the token length ceiling and was NOT executed. "
-                        "Reissue concise inspection calls or output your final `PASS`/`FAIL:` verdict."
-                    ),
-                })
-                continue
 
             pending_imgs: list[PendingImage] = []
             for tc in reply.tool_calls:
@@ -1921,6 +1921,9 @@ class EngineeringAgent:
                 cached_tok=final_reply.cache_read_tokens,
                 tools="none",
             )
+            if final_reply.finish_reason == "length":
+                self._last_pe_skipped = True
+                return True, []
             return parse_pe_verdict(final_reply.content)
 
         self._last_pe_skipped = True
@@ -2120,6 +2123,7 @@ class EngineeringAgent:
                 await self.compact(messages, force=False)
                 tools = self.worker_tools()
 
+                prev_final = self.session.final_message
                 try:
                     reply = await self.complete(messages, tools, role_label="worker", update_final=True)
                 except _TokenBudgetReached:
@@ -2130,9 +2134,6 @@ class EngineeringAgent:
                     break
 
                 self.turns += 1
-                if reply.input_tokens > 0:
-                    self.last_real_tokens = reply.input_tokens + reply.output_tokens
-                    self.last_real_msg_idx = len(messages) + 1
                 await emit_telem(
                     self.session,
                     "turn",
@@ -2143,26 +2144,33 @@ class EngineeringAgent:
                     cached_tok=reply.cache_read_tokens,
                     tools=",".join((t.get("function") or {}).get("name", "") for t in reply.tool_calls) or "none",
                 )
+                if reply.finish_reason == "length":
+                    # Restore pre-stream summary & discard incomplete assistant turn so next request has valid history.
+                    self.session.final_message = prev_final
+                    length_cutoffs += 1
+                    if length_cutoffs >= 2 and self.effort_override in ("DEFAULT", "high", "max"):
+                        self.effort_override = "medium"
+                    if reply.tool_calls:
+                        await self.session.log("Discarded truncated tool_calls batch (finish_reason=length)")
+                        retry_note = (
+                            "Previous tool call batch hit the token length ceiling and was discarded without executing. "
+                            "Keep reasoning brief and emit complete, smaller tool calls (or write code to a file) before finishing."
+                        )
+                    else:
+                        retry_note = "Previous output hit the token length ceiling and was discarded; keep reasoning brief and call tools or finalize concisely."
+                    messages.append({"role": "user", "content": retry_note})
+                    continue
+                length_cutoffs = 0
+
+                if reply.input_tokens > 0:
+                    self.last_real_tokens = reply.input_tokens + reply.output_tokens
+                    self.last_real_msg_idx = len(messages) + 1
                 messages.append(reply.to_assistant_message())
                 if reply.content and reply.content.strip():
                     last_summary = reply.content.strip()
                     self.session.final_message = last_summary[-4000:]
 
                 if reply.tool_calls:
-                    if reply.finish_reason == "length":
-                        length_cutoffs += 1
-                        if length_cutoffs >= 2 and self.effort_override in ("DEFAULT", "high", "max"):
-                            self.effort_override = "medium"
-                        await self.session.log("Discarded truncated tool_calls batch (finish_reason=length)")
-                        messages.append({
-                            "role": "user",
-                            "content": (
-                                "Previous tool call batch hit the token length ceiling and was NOT executed. "
-                                "Keep reasoning brief and emit complete, smaller tool calls (or write code to a file) before finishing."
-                            ),
-                        })
-                        continue
-                    length_cutoffs = 0
                     cur_sig = tuple(
                         (
                             str((tc.get("function") or {}).get("name") or ""),
@@ -2209,20 +2217,10 @@ class EngineeringAgent:
                 last_tool_sig = None
                 same_tool_streak = 0
 
-                # Model ended turn without tool calls. First catch length cutoff / empty reply.
-                if reply.finish_reason == "length" or not (reply.content or "").strip():
-                    if reply.finish_reason == "length":
-                        length_cutoffs += 1
-                        if length_cutoffs >= 2 and self.effort_override in ("DEFAULT", "high", "max"):
-                            self.effort_override = "medium"
-                        messages.append({
-                            "role": "user",
-                            "content": "Previous output hit the token length ceiling; keep reasoning brief and call tools or finalize concisely.",
-                        })
-                    else:
-                        messages.append({"role": "user", "content": "Continue completing the task and verify all deliverables."})
+                # Model ended turn without tool calls. Guard empty reply.
+                if not (reply.content or "").strip():
+                    messages.append({"role": "user", "content": "Continue completing the task and verify all deliverables."})
                     continue
-                length_cutoffs = 0
 
                 # Pillar 5 Closing Gate (L1 + optional L2)
                 if self.cfg.enable_pe_mode == "0":
@@ -2259,20 +2257,23 @@ class EngineeringAgent:
                 await emit_telem(self.session, "gate_l1", **{"pass": l1_ok, "issues": len(l1_issues)})
                 if not l1_ok:
                     await self.session.log("[gate_l1] " + " | ".join(str(x)[:160] for x in l1_issues[:8]))
-                    if l1_retries < self.cfg.max_l1_retries:
-                        l1_retries += 1
-                        messages.append({
-                            "role": "user",
-                            "content": (
-                                "Layer 1 verification detected issues in your deliverables/constraints:\n"
-                                + "\n".join(f"- {it}" for it in l1_issues)
-                                + "\nExecute real bash/write_file/edit_file tool calls now to fix every issue and "
-                                "finalize deliverables—do not stop with prose describing planned commands."
-                            ),
-                        })
-                        continue
-                    end_reason = "l1_max_retries"
-                    break
+                    real_issues = [it for it in l1_issues if not str(it).startswith("[L1_UNCHECKED]")]
+                    if real_issues:
+                        if l1_retries < self.cfg.max_l1_retries:
+                            l1_retries += 1
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "Layer 1 verification detected issues in your deliverables/constraints:\n"
+                                    + "\n".join(f"- {it}" for it in l1_issues)
+                                    + "\nExecute real bash/write_file/edit_file tool calls now to fix every issue and "
+                                    "finalize deliverables—do not stop with prose describing planned commands."
+                                ),
+                            })
+                            continue
+                        end_reason = "l1_max_retries"
+                        break
+                    await self.session.log("[gate_l1] checker unavailable (unchecked); proceeding without ordering file rewrites")
 
                 # Layer 2 fresh-context read-only PE audit (strictly bounded by budget & max reviews)
                 if (

@@ -2,7 +2,16 @@
 
 Verified harness changes from the initial prototype through Wave 32. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
 
-## Wave 32 (Independent audit hardening)
+## Wave 33 (Final Astra audit fixes)
+- Fixed truncated-turn history defect (`finish_reason="length"`) in both worker and Layer 2 PE reviewer loops: incomplete assistant turns are now discarded before appending to conversation history (never leaving unanswered `tool_calls` in the next outbound request or promoting cut-off text/summaries or truncated `PASS` verdicts); forced PE verdicts ending on `length` now record `verdict=SKIPPED`.
+- Removed dead `role_label != "wrapup"` bypass on the central `94M` preflight inside `complete()`.
+- Retried transient Layer 1 checker timeout/error once before emitting `[L1_UNCHECKED]`, and prevented `solve()` from burning `l1_retries` ordering file rewrites when all L1 issues are `[L1_UNCHECKED]` (while still enforcing any real defect and never marking `unchecked` as `PASS`).
+- Switched Layer 1 IFC temp target to an initially absent per-invocation filename (`tempfile.gettempdir()/_ple_l1_<pid>_<ns>.ifc`).
+- Anchored `parse_pe_verdict()` to reject contradictory `PASS` lines (`PASS/FAIL`, `PASS with issues`, `PASS` followed by `FAIL:`).
+- Guarded `tools/vision.py:validate_box()` against `null`, `bool`, non-finite, and overflow box coordinates.
+- Corrected Chat Completions SSE key terminology (`id`, not `call_id`), Dec 21 UTC comment date in `harness.py`, and Wave 33 test suite (`21/21` passing).
+
+## Wave 32 (`9f74ecb`, independent audit hardening)
 - Added `safe_bounded_int()` in `tools/__init__.py` rejecting booleans, `NaN`/`Inf`, extreme exponents (`OverflowError`), and invalid types across `exec_timeout()`, `read_file`, `view_image`, and `view_pdf`, plus non-string guards on `mcp_find`.
 - Flagged ambiguous SSE continuations (`index=None`, no `id`, empty function name across multiple open null-index slots) inside `_DeltaAccumulator` so `_stream_chat_once()` retries cleanly instead of splicing arguments onto the wrong tool call.
 - Discarded `finish_reason="length"` tool-call batches before execution in both worker and Layer 2 loops so truncated side effects never run.
@@ -48,6 +57,6 @@ Verified harness changes from the initial prototype through Wave 32. Only entrie
 - Completed 7-stage flag sweep on local `Qwen3-8B-AWQ` (`29/29` each; `no_ledger` disabled both ledger and observation masking, `no_vision` ran on non-VL weights).
 
 ## Early fixes (Waves 1 to 17)
-- Keyed SSE `_DeltaAccumulator` by `call_id` to stop parallel tool-call collisions when Gemini 3/4 emits `"index": null`.
+- Keyed SSE `_DeltaAccumulator` by `id` (Chat Completions `tc.id`) to stop parallel tool-call collisions when Gemini 3/4 emits `"index": null`.
 - Matched `taskbridge.Session.exec()` schema (`exec_succeeded()`, `exec_output()`, reverse-line `parse_last_json()`).
 - Scoped `tools/manifest.py` to `cwd`, added 8,000-char batched observation masking with a 3-turn debug shield and +10,000-token cooldown, bounded PE review rounds (`PLE_MAX_PE_REVIEWS=2`, `PLE_MAX_L1_RETRIES=3`), turn-budget nudges, and loop breaking (`3/5/8`).

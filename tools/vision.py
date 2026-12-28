@@ -100,11 +100,24 @@ def is_vision_capable(model_name: str) -> bool:
 
 
 def validate_box(box: Any, default: list[float] | None = None) -> tuple[float, float, float, float] | None:
+    import math
+
     if box is None:
         return tuple(default) if default else None  # type: ignore[return-value]
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         raise ValueError("crop_box/region must be [x0, y0, x1, y1]")
-    x0, y0, x1, y1 = (float(v) for v in box)
+    vals: list[float] = []
+    for v in box:
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            raise ValueError(f"invalid box coordinate {v!r}; expected finite number in [0, 1]")
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"invalid box coordinate {v!r}: {exc}") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"non-finite box coordinate {v!r}")
+        vals.append(fv)
+    x0, y0, x1, y1 = vals
     if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
         raise ValueError(f"invalid normalized box {[x0, y0, x1, y1]}; require 0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1")
     return (x0, y0, x1, y1)

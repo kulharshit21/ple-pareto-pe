@@ -216,7 +216,12 @@ def _check_one(p, label):
         ):
             import subprocess
             uses_ifc = (b"ifcopenshell" in src_bytes or b".ifc" in src_bytes)
-            tmp_ifc = "/tmp/_ple_l1_model.ifc" if uses_ifc else None
+            tmp_ifc = os.path.join(tempfile.gettempdir(), f"_ple_l1_{os.getpid()}_{time.monotonic_ns()}.ifc") if uses_ifc else None
+            if tmp_ifc and os.path.exists(tmp_ifc):
+                try:
+                    os.remove(tmp_ifc)
+                except OSError:
+                    pass
             cwd_now = os.path.dirname(p) or "/app"
             pre_ifcs = {}
             if uses_ifc and os.path.isdir(cwd_now):
@@ -621,8 +626,16 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
     if not clean:
         return False, ["PE reviewer returned an empty verdict; verify deliverables explicitly and output PASS or FAIL."]
     first_line = clean.splitlines()[0].strip()
-    if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?PASS\b", first_line, flags=re.IGNORECASE):
-        return True, []
+    if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
+        if re.search(
+            r"\b(?:FAIL|issue|issues|defect|defects|discrepanc\w*|error|errors|missing|not\s+pass\w*|incomplete|except|but|however)\b",
+            first_line,
+            flags=re.IGNORECASE,
+        ):
+            return False, [first_line]
+        rest = "\n".join(clean.splitlines()[1:])
+        if not re.search(r"(?im)^\s*(?:[*#_`>-]*\s*)?(?:verdict\s*:\s*)?FAIL\b", rest):
+            return True, []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     issues = [
         ln for ln in lines
@@ -782,20 +795,23 @@ async def run_layer1_audit(
             + "\n__PLE_L1_EOF__\n"
         )
         res = await session.exec(cmd, timeout_sec=timeout_sec)
+        if not exec_succeeded(res):
+            # Retry transient L1 checker failure/timeout once before recording unchecked.
+            res = await session.exec(cmd, timeout_sec=timeout_sec)
         if exec_succeeded(res):
             try:
                 parsed = parse_last_json(exec_output(res), dict)
                 issues.extend(parsed.get("issues") or [])
             except Exception as exc:
-                issues.append(f"L1 audit parse warning (status: unchecked): {exc}")
+                issues.append(f"[L1_UNCHECKED] L1 audit parse warning (status: unchecked): {exc}")
         elif res.get("timed_out"):
             issues.append(
-                f"Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
+                f"[L1_UNCHECKED] Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
                 "verify deliverables directly via bash before finishing."
             )
         else:
             issues.append(
-                f"Layer 1 deliverable audit failed to execute (exit_code={res.get('exit_code')}, status: unchecked); "
+                f"[L1_UNCHECKED] Layer 1 deliverable audit failed to execute (exit_code={res.get('exit_code')}, status: unchecked); "
                 "verify deliverables directly via bash before finishing."
             )
 
