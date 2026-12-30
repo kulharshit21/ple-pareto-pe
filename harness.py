@@ -1069,6 +1069,9 @@ class EngineeringAgent:
         self.last_bash_turn = -1
         self.last_script_write_turn = -1
         self._last_pe_skipped = False
+        self._last_pe_skip_reason = ""
+        self._last_pe_inconclusive = False
+        self._last_mcp_evidence_ok: bool | None = None
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1675,13 +1678,31 @@ class EngineeringAgent:
         return json.dumps({"ok": False, "error": f"unknown tool: {name}"}), None
 
     async def _extract_mcp_output(self, raw_json: str) -> tuple[str, PendingImage | None]:
-        """Strip large base64 MCP image blocks cleanly and attach via PendingImage when vision enabled."""
+        """Inspect original structured MCP JSON BEFORE clipping; reject errors/images on error conservatively."""
+        self._last_mcp_evidence_ok = False
         try:
             data = json.loads(raw_json)
         except Exception:
             return clip(raw_json, self.cfg.tool_result_chars), None
-        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return clip(raw_json, self.cfg.tool_result_chars), None
+        if data.get("isError") is True or data.get("ok") is False:
+            # Never attach images or count evidence from an MCP error response (even before clipping).
+            if isinstance(data.get("content"), list):
+                cleaned_parts = [
+                    {"type": "text", "text": "[MCP image omitted on error]"}
+                    if (isinstance(part, dict) and part.get("type") == "image" and part.get("data"))
+                    else part
+                    for part in data["content"]
+                ]
+                data["content"] = cleaned_parts
+                return clip(json.dumps(data), self.cfg.tool_result_chars), None
+            return clip(raw_json, self.cfg.tool_result_chars), None
+
+        content = data.get("content")
         pending: PendingImage | None = None
+        has_text = False
+        has_img = False
         if isinstance(content, list):
             new_content = []
             for part in content:
@@ -1701,13 +1722,25 @@ class EngineeringAgent:
                                 height=sent_sz[1],
                                 raw_bytes=len(norm),
                             )
+                            has_img = True
                         except Exception:
                             pass
                     new_content.append({"type": "text", "text": "[MCP image payload extracted]"})
                 else:
+                    if isinstance(part, dict) and part.get("type") == "text" and str(part.get("text") or "").strip():
+                        has_text = True
                     new_content.append(part)
             data["content"] = new_content
+            self._last_mcp_evidence_ok = bool(has_text or has_img)
             return clip(json.dumps(data), self.cfg.tool_result_chars), pending
+
+        if isinstance(content, str) and content.strip():
+            self._last_mcp_evidence_ok = True
+        elif data.get("structuredContent"):
+            self._last_mcp_evidence_ok = True
+        else:
+            # Conservative: malformed or missing content wrapper does not count as evidence.
+            self._last_mcp_evidence_ok = False
         return clip(raw_json, self.cfg.tool_result_chars), None
 
     async def _list_dir_readonly(self, path: str) -> str:
@@ -1814,7 +1847,50 @@ class EngineeringAgent:
         self._last_pe_skip_reason = ""
         self._last_pe_inconclusive = False
 
-        def _is_meaningful_pe_evidence(fn_name: str, txt: str, img: PendingImage | None) -> bool:
+        def _has_real_line_content(text_block: str) -> bool:
+            m_hdr = re.match(
+                r"^(?:\[[^\]]+\]\s*)?Showing lines\s+(\d+)-(\d+)\s+of\s+(\d+):\s*(.*)$",
+                text_block.strip(),
+                flags=re.DOTALL,
+            )
+            if not m_hdr:
+                return bool(text_block.strip())
+            s_ln, e_ln, tot = int(m_hdr.group(1)), int(m_hdr.group(2)), int(m_hdr.group(3))
+            if tot <= 0 or e_ln < s_ln or s_ln > tot:
+                return False
+            body = m_hdr.group(4)
+            for raw_ln in body.splitlines():
+                stripped_ln = re.sub(r"^\d+:\s?", "", raw_ln).strip()
+                if stripped_ln:
+                    return True
+            return False
+
+        def _is_meaningful_pe_evidence(fn_name: str, txt: str, img: PendingImage | None, mcp_ok: bool | None = None) -> bool:
+            if fn_name.startswith("mcp_") or fn_name == "mcp_call":
+                # Prefer pre-clipping structured MCP evaluation when dispatched through run_tool.
+                if mcp_ok is not None:
+                    return bool(mcp_ok)
+                if not txt or not txt.strip():
+                    return False
+                try:
+                    obj = json.loads(txt.strip())
+                except Exception:
+                    return False
+                if not isinstance(obj, dict) or obj.get("isError") is True or obj.get("ok") is False:
+                    return False
+                parts = obj.get("content")
+                if isinstance(parts, list):
+                    return any(
+                        isinstance(p, dict)
+                        and (
+                            (p.get("type") == "text" and str(p.get("text") or "").strip())
+                            or (p.get("type") == "image" and img is not None)
+                        )
+                        for p in parts
+                    )
+                if isinstance(parts, str):
+                    return bool(parts.strip())
+                return bool(obj.get("structuredContent"))
             if img is not None:
                 return True
             if not txt or not txt.strip():
@@ -1846,12 +1922,10 @@ class EngineeringAgent:
                         return False
                     if fn_name == "read_file" and "dir" in obj and isinstance(obj.get("entries"), list):
                         return False
-                    if fn_name.startswith("mcp_"):
-                        parts = obj.get("content")
-                        if isinstance(parts, list):
-                            return any(isinstance(p, dict) and str(p.get("text") or "").strip() for p in parts)
             except Exception:
                 pass
+            if fn_name == "read_file":
+                return _has_real_line_content(stripped)
             return True
 
         for pe_turn in range(turn_cap):
@@ -1925,6 +1999,7 @@ class EngineeringAgent:
             for tc in reply.tool_calls:
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name", ""))
+                self._last_mcp_evidence_ok = None
                 out_txt, img = await self.run_tool(
                     fn_name,
                     fn.get("arguments", ""),
@@ -1934,7 +2009,7 @@ class EngineeringAgent:
                 if (
                     fn_name in allowed_pe_names
                     and (fn_name in ("read_file", "view_pdf", "view_image", "manage_facts") or fn_name.startswith("mcp_"))
-                    and _is_meaningful_pe_evidence(fn_name, out_txt, img)
+                    and _is_meaningful_pe_evidence(fn_name, out_txt, img, mcp_ok=self._last_mcp_evidence_ok)
                 ):
                     pe_read_calls += 1
                 pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
@@ -1962,6 +2037,7 @@ class EngineeringAgent:
                 final_reply = await self.complete(pe_msgs, tools=None, role_label="pe", update_final=False)
             except _TokenBudgetReached:
                 self._last_pe_skipped = True
+                self._last_pe_skip_reason = "token_budget"
                 return True, []
             self.turns += 1
             await emit_telem(
@@ -1991,7 +2067,12 @@ class EngineeringAgent:
             return (final_cls == "PASS"), final_issues
 
         self._last_pe_skipped = True
-        self._last_pe_skip_reason = "time_or_token_budget"
+        if self.cum_total_tokens >= self.max_total_tokens:
+            self._last_pe_skip_reason = "token_budget"
+        elif usable is not None and usable <= 30.0:
+            self._last_pe_skip_reason = "time_budget"
+        else:
+            self._last_pe_skip_reason = "time_or_token_budget"
         return True, []
 
     async def solve(self) -> str:

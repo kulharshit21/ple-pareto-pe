@@ -86,15 +86,52 @@ class FactLedger:
 
     def __init__(self) -> None:
         self._facts: dict[str, dict[str, Any]] = {}
+        self._history: dict[str, list[dict[str, Any]]] = {}
         self._order: list[str] = []
         self._seq = 0
+
+    def _recompute_conflicts(self) -> None:
+        """Rebuild bidirectional conflict references consistently across all current facts."""
+        for fid in self._order:
+            self._facts[fid]["conflicts"] = []
+        for i, id_a in enumerate(self._order):
+            fa = self._facts[id_a]
+            pa = fa["parameter"].strip().lower()
+            ua = fa["unit"].strip().lower()
+            for id_b in self._order[i + 1 :]:
+                fb = self._facts[id_b]
+                if fb["parameter"].strip().lower() != pa:
+                    continue
+                ub = fb["unit"].strip().lower()
+                val_diff = fa["value"] != fb["value"]
+                unit_diff = bool(ua and ub and ua != ub)
+                if val_diff or unit_diff:
+                    fa["conflicts"].append({
+                        "other_id": id_b,
+                        "other_value": fb["value"],
+                        "other_unit": fb["unit"],
+                        "other_source": fb["source_file"],
+                    })
+                    fb["conflicts"].append({
+                        "other_id": id_a,
+                        "other_value": fa["value"],
+                        "other_unit": fa["unit"],
+                        "other_source": fa["source_file"],
+                    })
+
+    def get_history(self, fid: str) -> list[dict[str, Any]]:
+        """Return prior revisions saved before updates to `fid`."""
+        return [dict(h) for h in self._history.get(fid, [])]
 
     def handle(self, args: dict[str, Any]) -> str:
         """Dispatch `manage_facts` tool invocation and return compact JSON string."""
         action = str(args.get("action") or "").strip().lower()
         if action == "list":
             facts = [self._facts[fid] for fid in self._order]
-            return json.dumps({"ok": True, "count": len(facts), "facts": facts}, indent=2)
+            payload: dict[str, Any] = {"ok": True, "count": len(facts), "facts": facts}
+            if any(self._history.get(fid) for fid in self._order):
+                payload["revisions"] = {fid: self.get_history(fid) for fid in self._order if self._history.get(fid)}
+            return json.dumps(payload, indent=2)
 
         if action == "record":
             param = str(args.get("parameter") or "").strip()
@@ -103,10 +140,15 @@ class FactLedger:
             if not param:
                 return json.dumps({"ok": False, "error": "parameter is required for action='record'"})
             fid = str(args.get("id") or "").strip()
+            if fid and fid in self._facts:
+                return json.dumps({
+                    "ok": False,
+                    "error": f"fact id={fid!r} already exists; use action='update' to revise it or omit id to record a separate entry",
+                })
             if not fid:
                 self._seq += 1
                 fid = f"F-{self._seq:03d}"
-            while fid in self._facts and not args.get("id"):
+            while fid in self._facts:
                 self._seq += 1
                 fid = f"F-{self._seq:03d}"
             kind = str(args.get("kind") or "input").strip().lower()
@@ -118,28 +160,10 @@ class FactLedger:
             ev_kind = str(args.get("evidence_kind") or "asserted").strip().lower()
             if ev_kind not in VALID_EVIDENCE_KINDS:
                 return json.dumps({"ok": False, "error": f"invalid evidence_kind={ev_kind!r}; expected {VALID_EVIDENCE_KINDS}"})
-            # Retain prior value as a conflict when the same parameter is re-recorded with a different value.
-            conflicts: list[dict[str, str]] = []
-            for existing_id in self._order:
-                ef = self._facts[existing_id]
-                if existing_id != fid and ef["parameter"].strip().lower() == param.lower() and ef["value"] != val:
-                    conflicts.append({
-                        "prior_id": existing_id,
-                        "prior_value": ef["value"],
-                        "prior_unit": ef["unit"],
-                        "prior_source": ef["source_file"],
-                    })
-                    ef_confs = list(ef.get("conflicts") or [])
-                    ef_confs.append({
-                        "other_id": fid,
-                        "other_value": val,
-                        "other_unit": str(args.get("unit") or ""),
-                        "other_source": str(args.get("source_file") or ""),
-                    })
-                    ef["conflicts"] = ef_confs
 
             rec = {
                 "id": fid,
+                "revision": 1,
                 "parameter": param,
                 "value": val,
                 "unit": str(args.get("unit") or ""),
@@ -152,17 +176,20 @@ class FactLedger:
                 "tolerance": "" if args.get("tolerance") is None else str(args.get("tolerance")),
                 "unresolved_discrepancy": "" if args.get("unresolved_discrepancy") is None else str(args.get("unresolved_discrepancy")),
                 "notes": str(args.get("notes") or ""),
-                "conflicts": conflicts,
+                "conflicts": [],
             }
-            if fid not in self._facts:
-                self._order.append(fid)
+            self._order.append(fid)
             self._facts[fid] = rec
-            return json.dumps({"ok": True, "fact": rec})
+            self._history[fid] = []
+            self._recompute_conflicts()
+            return json.dumps({"ok": True, "fact": self._facts[fid]})
 
         if action == "update":
             fid = str(args.get("id") or "").strip()
             if not fid or fid not in self._facts:
                 return json.dumps({"ok": False, "error": f"unknown id={fid!r} for action='update'"})
+            prior = dict(self._facts[fid])
+            prior.pop("conflicts", None)
             rec = dict(self._facts[fid])
             if "kind" in args and args["kind"] is not None:
                 kind = str(args["kind"]).strip().lower()
@@ -181,9 +208,12 @@ class FactLedger:
                 rec["evidence_kind"] = ev_kind
             for field in ("parameter", "value", "unit", "source_file", "location", "code_clause", "tolerance", "unresolved_discrepancy", "notes"):
                 if field in args and args[field] is not None:
-                    rec[field] = str(args[field])
+                    rec[field] = str(args[field]).strip() if field in ("parameter", "value") else str(args[field])
+            self._history.setdefault(fid, []).append(prior)
+            rec["revision"] = int(prior.get("revision") or 1) + 1
             self._facts[fid] = rec
-            return json.dumps({"ok": True, "fact": rec})
+            self._recompute_conflicts()
+            return json.dumps({"ok": True, "fact": self._facts[fid], "history": self.get_history(fid)})
 
         return json.dumps({"ok": False, "error": f"unknown action={action!r}; use record, update, or list"})
 

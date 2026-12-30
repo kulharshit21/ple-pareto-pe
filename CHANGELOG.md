@@ -1,8 +1,19 @@
 # Changelog
 
-Verified harness changes from the initial prototype through Wave 35. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+Verified harness changes from the initial prototype through Wave 36 (local release candidate, not pushed). Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
 
-## Wave 35 (Astra 6.3 Wave 34 counterexample fixes)
+## Wave 36 (Final $0 release hardening, local branch `wave36-release`)
+- Rejected empty files, whitespace-only files, zero-content formatted headers, and offsets beyond EOF from counting as PE evidence across both normal and forced `PASS` verdicts (`harness.py`, exercised via real `read_file` + `extract_readable_file`).
+- Evaluated MCP `isError`, `ok: false`, image omission on error, and content availability from the original unclipped structured JSON inside `_extract_mcp_output()`, rejecting malformed and 50,000-character error payloads conservatively.
+- Consolidated `classify_pe_verdict()` with shared plural-safe `_ADVERSE_TERM_RE` across first and subsequent lines (catching `ERRORS`/`ISSUES`/`DEFECTS`, embedded `"corrupt workbook"`, `"unresolved safety defects"`, `"No errors were corrected."`, while preserving clean negations and `INCONCLUSIVE`).
+- Initialized the single overall L1 deadline before `collect_snapshot()`, respected shorter `session.time_left()`, removed unconditional `idx == 0` retry after deadline expiration, and propagated checker-response `truncated=True` as `[L1_UNCHECKED]` while preserving any defects parsed prior to truncation (`tools/pe_gate.py`).
+- Hardened `FactLedger`: blocked duplicate explicit-ID silent replacement, preserved numeric `0` and `evidence_kind`, retained historical revisions separately in `_history`, and rebuilt bidirectional conflict references cleanly on every `record`/`update` (`tools/ledger.py`).
+- Fixed forced-verdict `token_budget` skip reason in `_run_layer2_pe_review()` (`28/28` tests passing).
+
+## Wave 35-Research (`0809ee7`, local branch `wave35-research`)
+- Added `elif changed:` guard on empty truncated snapshots, single overall L1 budget across batches, 3-state `classify_pe_verdict()`, evidence-grounded `pe_read_calls` (rejecting empty/asserted ledger, dir listings, empty output, `isError: true`), accurate `_last_pe_skip_reason`, targeted repair prompt, and optional `evidence_kind` / `tolerance` / `unresolved_discrepancy` on `FactLedger` (`26/26` tests passing).
+
+## Wave 35 (`7c48429`, `origin/main`)
 - Propagated snapshot walk-limit (`walk_truncated`), serialized JSON byte-cap (`<= 70 KB` under the `100 KB` protocol `exec` cap), and transport truncation (`res.get("truncated")`) as `[L1_UNCHECKED]` in `tools/pe_gate.py` so oversized workspaces can never silently pass L1.
 - Anchored negated clean phrases in `parse_pe_verdict()` to end-of-clause/line punctuation and rejected defect/error/missing statements on subsequent lines (closing `PASS - no issues resolved`, `PASS - no errors were corrected`, and `PASS\nMissing workbook` while preserving `PASS - no issues`).
 - Added exact counterexample regression tests (`24/24` passing).

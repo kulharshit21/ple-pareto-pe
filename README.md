@@ -100,7 +100,7 @@ Every binary comparison in this sweep has `p >= 0.375`. Note that `no_ledger` di
 
 ## Verification
 
-Run the 24 offline unit, protocol, and Wave 32-35 regression tests (no Docker or API keys needed):
+Run the 28 offline unit, protocol, and Wave 32-36 regression tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
@@ -131,7 +131,7 @@ harness.py                # EngineeringAgent loop, SSE recovery, compaction, L2 
 taskbridge.py             # Official protocol bridge copied verbatim from google-research/ple
 requirements.txt          # Pinned minimal deps: openai, websockets, pillow, certifi
 tools/                    # Task-side manifest, ledger, vision, sandbox, and PE gate modules
-tests/                    # 24 offline unit, protocol, and Wave 32-35 regression tests
+tests/                    # 28 offline unit, protocol, and Wave 32-36 regression tests
 assets/                   # Cover, thumbnail, and Figures 1-3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (no task prompts or files)
 artifacts/                # 29/29 unmodified exports from nim_8b5e_29 (24 usable, 5 empty)

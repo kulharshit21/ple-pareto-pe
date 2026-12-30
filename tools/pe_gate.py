@@ -666,13 +666,20 @@ PE_SYSTEM_PROMPT = (
 _NEGATED_CLEAN_RE = re.compile(
     r"\b(?:no|zero|without|0)\s+"
     r"(?:(?:open|remaining|critical|blocking|major|minor|unresolved|concrete|actionable|material|known|further)\s+)*"
-    r"(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|"
+    r"(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|mismatches?|"
     r"missing(?:\s+(?:items?|files?|deliverables?|statements?|sections?|data|records?|requirements?|values?))?)"
     r"(?:\s+(?:found|detected|observed|identified|noted|remain(?:ing)?|present))?"
     r"(?=\s*(?:$|[,;.)\]\u2013\u2014-]))",
     flags=re.IGNORECASE,
 )
 
+_ADVERSE_TERM_RE = re.compile(
+    r"\b(?:fail(?:s|ed|ure|ures|ing)?|issues?|defects?|discrepanc(?:y|ies)|errors?|"
+    r"missing|not\s+pass(?:ed|ing)?|incomplete|unresolved|unfixed|unaddressed|unverified|"
+    r"corrupt(?:ed)?|broken|wrong|mismatch(?:es|ed)?|violat(?:e|es|ed|ion|ions)|"
+    r"invalid|unacceptable|non[- ]?compliant|cannot\s+verify|unable\s+to\s+verify|except|however)\b",
+    flags=re.IGNORECASE,
+)
 
 _INCONCLUSIVE_RE = re.compile(
     r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*\b(?:INCONCLUSIVE|SKIPPED|UNABLE\s+TO\s+VERIFY|CANNOT\s+VERIFY|AMBIGUOUS)\b",
@@ -690,40 +697,26 @@ def classify_pe_verdict(text: str) -> tuple[str, list[str]]:
         return "INCONCLUSIVE", [first_line[:600]]
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
         first_line_check = _NEGATED_CLEAN_RE.sub("", first_line)
-        if re.search(
-            r"\b(?:FAIL|issue|issues|defect|defects|discrepanc\w*|error|errors|missing|not\s+pass\w*|incomplete|unresolved|unfixed|unaddressed|unverified|except|but|however)\b",
-            first_line_check,
-            flags=re.IGNORECASE,
-        ):
+        if _ADVERSE_TERM_RE.search(first_line_check) or re.search(r"\bbut\b", first_line_check, flags=re.IGNORECASE):
             return "FAIL", [first_line]
-        bad_rest = False
+        bad_rest_lines: list[str] = []
         for rln in clean.splitlines()[1:]:
             rln_s = rln.strip()
             if not rln_s:
                 continue
-            if re.match(r"^(?:[*#_`>-]*\s*)?(?:verdict\s*:\s*)?FAIL\b", rln_s, flags=re.IGNORECASE):
-                bad_rest = True
-                break
             rln_clean = _NEGATED_CLEAN_RE.sub("", rln_s)
-            if re.match(
-                r"^(?:[*#_`>-]*\s*)(?:\d+[.)]\s*)?(?:verdict\s*:\s*)?(?:(?:no|zero|0)\s+)?(?:FAIL|MISSING|ERROR|ERRORS|DEFECT|DEFECTS|ISSUE|ISSUES|DISCREPANC(?:Y|IES)|VIOLATION|VIOLATIONS|BROKEN|CORRUPT|INCOMPLETE|UNVERIFIED|UNRESOLVED)\b",
-                rln_clean,
-                flags=re.IGNORECASE,
-            ):
-                bad_rest = True
-                break
-        if not bad_rest:
+            if _ADVERSE_TERM_RE.search(rln_clean):
+                bad_rest_lines.append(rln_s)
+        if not bad_rest_lines:
             return "PASS", []
+        return "FAIL", bad_rest_lines[:15]
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     issues = [
         ln for ln in lines
         if not re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?FAIL\s*:?[*_`]*$", ln, flags=re.IGNORECASE)
     ]
     if not re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*FAIL\b", first_line, flags=re.IGNORECASE):
-        if not any(
-            re.search(r"\b(?:FAIL|MISSING|ERROR|DEFECT|DISCREPANC\w*|WRONG|CORRUPT|BROKEN|VIOLAT\w*|INCOMPLETE|UNVERIFIED)\b", ln, flags=re.IGNORECASE)
-            for ln in lines
-        ):
+        if not any(_ADVERSE_TERM_RE.search(_NEGATED_CLEAN_RE.sub("", ln)) for ln in lines):
             return "INCONCLUSIVE", (issues[:15] if issues else [clean[:600]])
     return "FAIL", (issues[:15] if issues else [clean[:600]])
 
@@ -850,20 +843,40 @@ async def run_layer1_audit(
 
     Returns: `(passed, issues, changed_paths)`.
     """
-    raw_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
+    # Initialize one overall L1 deadline before snapshot collection, respecting caller & session remaining time.
+    caller_budget = max(0.0, float(timeout_sec))
+    sess_left_fn = getattr(session, "time_left", None)
+    if callable(sess_left_fn):
+        try:
+            sess_left = sess_left_fn()
+            if isinstance(sess_left, (int, float)) and sess_left >= 0:
+                caller_budget = min(caller_budget, float(sess_left))
+        except Exception:
+            pass
+    overall_l1_deadline = time.monotonic() + caller_budget
+    issues: list[str] = []
+    changed: list[str] = []
     truncated_count = 0
     walk_truncated = False
     transport_truncated = False
-    if isinstance(raw_snap, dict):
-        walk_truncated = bool(raw_snap.get("walk_truncated"))
-        transport_truncated = bool(raw_snap.get("transport_truncated"))
-    if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
-        changed = list(raw_snap.get("changed") or [])
-        truncated_count = int(raw_snap.get("truncated_count") or 0)
+
+    snap_rem = overall_l1_deadline - time.monotonic()
+    if snap_rem < 1.0:
+        issues.append(
+            "[L1_UNCHECKED] Overall Layer 1 time budget exhausted before snapshot collection (status: unchecked)."
+        )
+        transport_truncated = True
     else:
-        snap_map = raw_snap.get("snap", raw_snap) if isinstance(raw_snap, dict) else {}
-        changed = diff_snapshot(baseline_snapshot, snap_map)
-    issues: list[str] = []
+        raw_snap = await collect_snapshot(session, timeout_sec=max(1, min(20, int(snap_rem))))
+        if isinstance(raw_snap, dict):
+            walk_truncated = bool(raw_snap.get("walk_truncated"))
+            transport_truncated = bool(raw_snap.get("transport_truncated"))
+        if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
+            changed = list(raw_snap.get("changed") or [])
+            truncated_count = int(raw_snap.get("truncated_count") or 0)
+        else:
+            snap_map = raw_snap.get("snap", raw_snap) if isinstance(raw_snap, dict) else {}
+            changed = diff_snapshot(baseline_snapshot, snap_map)
 
     deliverable_exts = (
         ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".ifc", ".dxf", ".zip", ".json", ".md", ".csv", ".txt"
@@ -917,19 +930,17 @@ async def run_layer1_audit(
                 )
 
     if changed:
-        # Enforce a single overall L1 wall-time budget across all batches and retries.
-        overall_l1_deadline = time.monotonic() + max(25.0, float(timeout_sec))
         for idx in range(0, len(changed), 80):
             batch = changed[idx : idx + 80]
-            rem_l1 = int(overall_l1_deadline - time.monotonic())
-            if idx > 0 and rem_l1 < 3:
+            rem_l1 = overall_l1_deadline - time.monotonic()
+            if rem_l1 < 1.0:
                 remaining_files = len(changed) - idx
                 issues.append(
                     f"[L1_UNCHECKED] Overall Layer 1 time budget exhausted before batch starting at index {idx} "
                     f"({remaining_files} file(s) unchecked; status: unchecked)."
                 )
                 break
-            batch_tmo = max(3, min(timeout_sec, max(3, rem_l1)))
+            batch_tmo = max(1, min(int(timeout_sec), int(rem_l1)))
             cmd = (
                 f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
                 f"{shlex.quote('1' if require_ifc4 else '0')} 1 <<'__PLE_L1_EOF__'\n"
@@ -939,8 +950,8 @@ async def run_layer1_audit(
             res = await session.exec(cmd, timeout_sec=batch_tmo)
             retried_no_scripts = False
             if not exec_succeeded(res):
-                rem_retry = int(overall_l1_deadline - time.monotonic())
-                if rem_retry >= 2 or idx == 0:
+                rem_retry = overall_l1_deadline - time.monotonic()
+                if rem_retry >= 2.0:
                     # Retry transient L1 checker failure/timeout once with script execution disabled
                     # so deliverable generators are never executed twice.
                     retried_no_scripts = True
@@ -950,8 +961,20 @@ async def run_layer1_audit(
                         + _L1_CHECK_FILES_SCRIPT
                         + "\n__PLE_L1_EOF__\n"
                     )
-                    res = await session.exec(cmd_retry, timeout_sec=max(2, min(timeout_sec, max(2, rem_retry))))
-            if exec_succeeded(res):
+                    res = await session.exec(cmd_retry, timeout_sec=max(1, min(int(timeout_sec), int(rem_retry))))
+            resp_truncated = bool(isinstance(res, dict) and res.get("truncated"))
+            if resp_truncated:
+                issues.append(
+                    "[L1_UNCHECKED] Layer 1 checker output truncated by transport limit (status: unchecked); "
+                    "verify deliverables directly via bash before finishing."
+                )
+                # Preserve any genuine defects emitted prior to truncation without suppressing them.
+                try:
+                    partial_parsed = parse_last_json(exec_output(res), dict)
+                    issues.extend(partial_parsed.get("issues") or [])
+                except Exception:
+                    pass
+            elif exec_succeeded(res):
                 try:
                     parsed = parse_last_json(exec_output(res), dict)
                     issues.extend(parsed.get("issues") or [])
@@ -972,7 +995,7 @@ async def run_layer1_audit(
                     issues.append(f"[L1_UNCHECKED] L1 audit parse warning (status: unchecked): {exc}")
             elif res.get("timed_out"):
                 issues.append(
-                    f"[L1_UNCHECKED] Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
+                    f"[L1_UNCHECKED] Layer 1 deliverable audit timed out after {batch_tmo}s (status: unchecked); "
                     "verify deliverables directly via bash before finishing."
                 )
             else:

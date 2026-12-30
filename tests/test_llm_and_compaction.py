@@ -1322,6 +1322,156 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave36_empty_slice_mcp_preclip_and_forced_token_budget_reason(self) -> None:
+        import base64 as _b64
+        import io as _io
+        from PIL import Image as _Img
+
+        async def _run() -> None:
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://mock/v1",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=False,
+                enable_vision=True,
+                enable_sandbox=False,
+                enable_pe_mode="1",
+                enable_cache=True,
+                enable_obs_mask=False,
+                max_pe_reviews=1,
+                max_l1_retries=0,
+                max_worker_turns=10,
+                pe_max_turns=2,
+                tool_result_chars=2000,
+                keep_recent_results=2,
+                max_images=2,
+                finish_margin_sec=10,
+                pe_cutoff_sec=10,
+            )
+
+            # 1) Empty file, whitespace-only file, and offset beyond EOF via real read_file + extract_readable_file
+            for label, raw_bytes, rargs in (
+                ("empty", b"", '{"path":"/app/empty.md"}'),
+                ("whitespace", b"   \n\t \n", '{"path":"/app/ws.md"}'),
+                ("past_eof", b"line1\nline2\n", '{"path":"/app/short.md","offset":99,"limit":10}'),
+            ):
+                class _FileSess(_FakeSession):
+                    def __init__(self, payload: bytes) -> None:
+                        super().__init__()
+                        self._p = payload
+
+                    async def read_file(self, path: str) -> bytes:
+                        return self._p
+
+                for pe_turns in (2, 1):
+                    c2 = harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": pe_turns})
+                    ag_f = harness.EngineeringAgent(_FileSess(raw_bytes), c2, client=object())  # type: ignore[arg-type]
+                    st = {"n": 0}
+
+                    async def _fc(messages, tools, *, role_label="pe", update_final=False, _ra=rargs):
+                        st["n"] += 1
+                        if st["n"] == 1:
+                            return harness.LLMReply(
+                                content="reading",
+                                finish_reason="tool_calls",
+                                tool_calls=[{"id": "rf1", "type": "function", "function": {"name": "read_file", "arguments": _ra}}],
+                            )
+                        return harness.LLMReply(content="PASS", finish_reason="stop")
+
+                    ag_f.complete = _fc  # type: ignore[method-assign]
+                    await ag_f._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+                    self.assertTrue(ag_f._last_pe_skipped, msg=f"{label} turns={pe_turns}")
+                    self.assertEqual(ag_f._last_pe_skip_reason, "no_evidence", msg=f"{label} turns={pe_turns}")
+
+            # 2) Short & 50,000-char MCP error payloads (incl. embedded image!) via real schemas_by_server & _extract_mcp_output
+            png_buf = _io.BytesIO()
+            _Img.new("RGB", (32, 32), (255, 0, 0)).save(png_buf, format="PNG")
+            img_b64 = _b64.b64encode(png_buf.getvalue()).decode("ascii")
+            mcp_cases = [
+                ("short_err_img", json.dumps({"isError": True, "content": [{"type": "text", "text": "denied"}, {"type": "image", "data": img_b64}]})),
+                ("50k_err_tail", json.dumps({"content": [{"type": "text", "text": "x" * 50_000}], "isError": True})),
+                ("50k_ok_false", json.dumps({"content": [{"type": "text", "text": "x" * 50_000}], "ok": False})),
+                ("malformed", "{not json"),
+            ]
+            for label, raw_mcp in mcp_cases:
+                ag_m = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+                sch = {"type": "function", "function": {"name": "mcp_app__get_doc", "parameters": {"type": "object", "properties": {}}}}
+                ag_m.mcp.schemas_by_server = {"app": [{"name": "get_doc", "description": "", "schema": sch}]}
+                self.assertIn("mcp_app__get_doc", {t["function"]["name"] for t in ag_m.pe_tools()})
+
+                class _FakeMCPClient:
+                    def __init__(self, payload: str) -> None:
+                        self._payload = payload
+
+                    async def call_tool(self, tname: str, args: dict) -> dict:
+                        raise AssertionError("call_mcp patched")
+
+                async def _mock_call_mcp(server_or_full, tool, args, _raw=raw_mcp):
+                    return _raw
+
+                ag_m.mcp.call_mcp = _mock_call_mcp  # type: ignore[method-assign]
+                # Direct _extract_mcp_output image-drop check on error
+                _, img_out = await ag_m._extract_mcp_output(raw_mcp)
+                self.assertIsNone(img_out, msg=label)
+                self.assertFalse(ag_m._last_mcp_evidence_ok, msg=label)
+
+                ms = {"n": 0}
+
+                async def _mc(messages, tools, *, role_label="pe", update_final=False):
+                    ms["n"] += 1
+                    if ms["n"] == 1:
+                        return harness.LLMReply(
+                            content="check mcp",
+                            finish_reason="tool_calls",
+                            tool_calls=[{"id": "m1", "type": "function", "function": {"name": "mcp_app__get_doc", "arguments": "{}"}}],
+                        )
+                    return harness.LLMReply(content="PASS", finish_reason="stop")
+
+                ag_m.complete = _mc  # type: ignore[method-assign]
+                await ag_m._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+                self.assertTrue(ag_m._last_pe_skipped, msg=label)
+                self.assertEqual(ag_m._last_pe_skip_reason, "no_evidence", msg=label)
+
+            # 3) Forced-verdict token_budget skip reason (pre-check and exception path)
+            c_f = harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": 1})
+            ag_tb = harness.EngineeringAgent(_FakeSession(), c_f, client=object())  # type: ignore[arg-type]
+            tb_n = {"n": 0}
+
+            async def _tb_comp(messages, tools, *, role_label="pe", update_final=False):
+                tb_n["n"] += 1
+                ag_tb.cum_total_tokens = ag_tb.max_total_tokens
+                return harness.LLMReply(
+                    content="tool",
+                    finish_reason="tool_calls",
+                    tool_calls=[{"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/x"}'}}],
+                )
+
+            ag_tb.complete = _tb_comp  # type: ignore[method-assign]
+            await ag_tb._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+            self.assertTrue(ag_tb._last_pe_skipped)
+            self.assertEqual(ag_tb._last_pe_skip_reason, "token_budget")
+
+            ag_tbe = harness.EngineeringAgent(_FakeSession(), c_f, client=object())  # type: ignore[arg-type]
+            tbe_n = {"n": 0}
+
+            async def _tbe_comp(messages, tools, *, role_label="pe", update_final=False):
+                tbe_n["n"] += 1
+                if tbe_n["n"] == 1:
+                    return harness.LLMReply(
+                        content="tool",
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "t2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/x"}'}}],
+                    )
+                raise harness._TokenBudgetReached("94M hit")
+
+            ag_tbe.complete = _tbe_comp  # type: ignore[method-assign]
+            await ag_tbe._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+            self.assertTrue(ag_tbe._last_pe_skipped)
+            self.assertEqual(ag_tbe._last_pe_skip_reason, "token_budget")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

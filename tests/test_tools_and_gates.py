@@ -1215,7 +1215,7 @@ class TestToolsAndGates(unittest.TestCase):
                     return {"exit_code": 0, "output": json.dumps({"ok": True, "issues": [], "skipped": [], "skipped_scripts": []})}
 
             orig_mono = _t.monotonic
-            ticks = iter([100.0, 100.0, 124.0, 124.0, 126.0, 126.0])
+            ticks = iter([100.0, 100.0, 101.0, 126.0, 126.0])
             # Fake monotonic advancing past deadline after batch 1
             pe_gate.time.monotonic = lambda: next(ticks, 200.0)  # type: ignore[assignment]
             try:
@@ -1226,6 +1226,122 @@ class TestToolsAndGates(unittest.TestCase):
             self.assertEqual(sb.batches, 1)
             self.assertFalse(ok_sb)
             self.assertTrue(any("Overall Layer 1 time budget exhausted" in it for it in issues_sb), msg=issues_sb)
+
+        asyncio.run(_run())
+
+    def test_wave36_verdict_deadline_truncation_and_ledger_revisions(self) -> None:
+        # 1) Consolidated verdict detection: plurals, embedded adverse clauses, clean negations, INCONCLUSIVE
+        for ok_txt in (
+            "PASS",
+            "**PASS**",
+            "Verdict: PASS",
+            "PASS - no issues",
+            "PASS - zero errors",
+            "PASS - no remaining discrepancies",
+            "PASS - no missing files",
+            "PASS\nNo issues found.",
+            "PASS\nAll sheets verified; zero errors.",
+        ):
+            self.assertEqual(pe_gate.classify_pe_verdict(ok_txt)[0], "PASS", msg=ok_txt)
+        for fail_txt in (
+            "PASS/FAIL",
+            "PASS - no issues resolved",
+            "PASS - no errors were corrected",
+            "PASS - no issues, however unit conversion is wrong",
+            "PASS - missing calibration table",
+            "PASS\nThe deliverable contains a corrupt workbook.",
+            "PASS\nFound unresolved safety defects in section 4.",
+            "PASS\nNo errors were corrected.",
+            "PASS\nMissing workbook",
+            "Note: two ERRORS remain.",
+            "Note: one ISSUE open.",
+            "Note: DEFECTS detected.",
+        ):
+            self.assertEqual(pe_gate.classify_pe_verdict(fail_txt)[0], "FAIL", msg=fail_txt)
+        for inc_txt in (
+            "",
+            "INCONCLUSIVE: encrypted PDF",
+            "Looks mostly fine, please check page 2 later.",
+        ):
+            self.assertEqual(pe_gate.classify_pe_verdict(inc_txt)[0], "INCONCLUSIVE", msg=inc_txt)
+
+        # 2) FactLedger duplicate explicit ID blocked, numeric 0 retained, bidirectional conflicts & history
+        fl = ledger.FactLedger()
+        r1 = json.loads(fl.handle({"action": "record", "id": "F-010", "parameter": "Offset", "value": 0, "unit": "mm", "evidence_kind": "file_observed"}))
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["fact"]["value"], "0")
+        r_dup = json.loads(fl.handle({"action": "record", "id": "F-010", "parameter": "Offset", "value": "9", "unit": "mm"}))
+        self.assertFalse(r_dup["ok"])
+        self.assertEqual(json.loads(fl.handle({"action": "list"}))["facts"][0]["value"], "0")
+        r2 = json.loads(fl.handle({"action": "record", "id": "F-011", "parameter": "Offset", "value": "5", "unit": "mm", "source_file": "rev2.xlsx"}))
+        self.assertTrue(r2["ok"])
+        self.assertEqual(len(r2["fact"]["conflicts"]), 1)
+        self.assertEqual(len(fl._facts["F-010"]["conflicts"]), 1)
+        # Update F-011 to match F-010 -> both conflicts clear & history retained!
+        u1 = json.loads(fl.handle({"action": "update", "id": "F-011", "value": "0", "status": "PASS", "evidence_kind": "verified"}))
+        self.assertTrue(u1["ok"])
+        self.assertEqual(u1["fact"]["revision"], 2)
+        self.assertEqual(u1["fact"]["conflicts"], [])
+        self.assertEqual(fl._facts["F-010"]["conflicts"], [])
+        self.assertEqual(len(u1["history"]), 1)
+        self.assertEqual(u1["history"][0]["value"], "5")
+
+        # 3) L1 deadline before snapshot, no unconditional idx==0 retry, checker truncated=True preserves defects
+        async def _run() -> None:
+            class _ExpiredSess:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def time_left(self) -> float:
+                    return 0.2
+
+                async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                    self.calls += 1
+                    return {"exit_code": 0, "output": "{}"}
+
+            es = _ExpiredSess()
+            ok_exp, iss_exp, _ = await pe_gate.run_layer1_audit(es, {}, None, timeout_sec=30, workdir="/app")  # type: ignore[arg-type]
+            self.assertEqual(es.calls, 0)
+            self.assertFalse(ok_exp)
+            self.assertTrue(all(it.startswith("[L1_UNCHECKED]") for it in iss_exp))
+
+            class _NoUncondRetrySess:
+                def __init__(self) -> None:
+                    self.l1_calls = 0
+
+                async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                    if "err_tokens" not in cmd:
+                        return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": ["/app/output/a.txt"]})}
+                    self.l1_calls += 1
+                    return {"exit_code": 137, "output": "", "timed_out": True}
+
+            import time as _t
+            orig = _t.monotonic
+            seq = iter([10.0, 10.0, 10.5, 19.5])
+            pe_gate.time.monotonic = lambda: next(seq, 25.0)  # type: ignore[assignment]
+            try:
+                ns = _NoUncondRetrySess()
+                ok_nr, iss_nr, _ = await pe_gate.run_layer1_audit(ns, {}, None, timeout_sec=10, workdir="/app")  # type: ignore[arg-type]
+            finally:
+                pe_gate.time.monotonic = orig  # type: ignore[assignment]
+            self.assertEqual(ns.l1_calls, 1)
+            self.assertFalse(ok_nr)
+            self.assertTrue(any("[L1_UNCHECKED]" in it for it in iss_nr))
+
+            class _TruncCheckerSess:
+                async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                    if "err_tokens" not in cmd:
+                        return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": ["/app/output/a.xlsx"]})}
+                    return {
+                        "exit_code": 0,
+                        "output": json.dumps({"ok": False, "issues": ["Workbook error token #REF! found in a.xlsx"]}),
+                        "truncated": True,
+                    }
+
+            ok_tc, iss_tc, _ = await pe_gate.run_layer1_audit(_TruncCheckerSess(), {}, None, timeout_sec=10, workdir="/app")  # type: ignore[arg-type]
+            self.assertFalse(ok_tc)
+            self.assertTrue(any("[L1_UNCHECKED]" in it and "truncated" in it.lower() for it in iss_tc), msg=iss_tc)
+            self.assertTrue(any("#REF!" in it for it in iss_tc), msg=iss_tc)
 
         asyncio.run(_run())
 
