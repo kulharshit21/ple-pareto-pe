@@ -1065,6 +1065,88 @@ class TestToolsAndGates(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave35_snapshot_truncation_and_strict_negated_pass(self) -> None:
+        # 1) Exact Wave 34 counterexamples for parse_pe_verdict
+        for ok_pass in (
+            "PASS - no issues",
+            "PASS - zero errors",
+            "PASS - no missing files",
+            "PASS - no issues found.",
+            "PASS (zero errors, no missing files)",
+            "PASS\nNo issues found.",
+            "PASS\nEverything checks out.",
+        ):
+            self.assertEqual(pe_gate.parse_pe_verdict(ok_pass), (True, []), msg=ok_pass)
+        for bad_pass in (
+            "PASS/FAIL",
+            "PASS - no issues, however unit error",
+            "PASS - no issues resolved",
+            "PASS - no errors were corrected",
+            "PASS\nMissing workbook",
+            "PASS\n1. Missing workbook",
+            "PASS\nNo errors were corrected.",
+        ):
+            self.assertFalse(pe_gate.parse_pe_verdict(bad_pass)[0], msg=bad_pass)
+
+        # 2) Transport truncation & walk_truncated emit [L1_UNCHECKED] (never false PASS)
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                good = root / "output" / "ok.txt"
+                good.parent.mkdir(parents=True, exist_ok=True)
+                good.write_text("ok content\n", encoding="utf-8")
+
+                class _TransportTruncSess:
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        if "err_tokens" not in cmd:
+                            return {
+                                "exit_code": 0,
+                                "output": json.dumps({"diff_mode": True, "changed": [str(good)]}),
+                                "truncated": True,
+                            }
+                        return {"exit_code": 0, "output": json.dumps({"ok": True, "issues": [], "skipped": [], "skipped_scripts": []})}
+
+                ok_t, issues_t, _ = await pe_gate.run_layer1_audit(_TransportTruncSess(), {}, None, workdir=str(root))  # type: ignore[arg-type]
+                self.assertFalse(ok_t)
+                self.assertTrue(any("[L1_UNCHECKED]" in it and "transport" in it.lower() for it in issues_t), msg=issues_t)
+
+                class _WalkTruncSess:
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        if "err_tokens" not in cmd:
+                            return {
+                                "exit_code": 0,
+                                "output": json.dumps({"diff_mode": True, "changed": [str(good)], "walk_truncated": True}),
+                                "truncated": False,
+                            }
+                        return {"exit_code": 0, "output": json.dumps({"ok": True, "issues": [], "skipped": [], "skipped_scripts": []})}
+
+                ok_w, issues_w, _ = await pe_gate.run_layer1_audit(_WalkTruncSess(), {}, None, workdir=str(root))  # type: ignore[arg-type]
+                self.assertFalse(ok_w)
+                self.assertTrue(any("[L1_UNCHECKED]" in it and "scan limit" in it.lower() for it in issues_w), msg=issues_w)
+
+                # 3) Byte-size cap inside _SNAPSHOT_ONLY_SCRIPT prevents >70KB JSON output (stays under 100KB protocol cap)
+                long_dir = root / ("nested_" * 8 + "dir")
+                long_dir.mkdir(parents=True, exist_ok=True)
+                for i in range(400):
+                    (long_dir / f"{'f' * 115}_{i:04d}.txt").write_text("x", encoding="utf-8")
+                snap_res = pe_gate._SNAPSHOT_ONLY_SCRIPT
+                base_file = root / "base.json"
+                base_file.write_text("{}", encoding="utf-8")
+                adapted = snap_res.replace('"/tmp/_ple_runtime/baseline_snapshot.json"', repr(str(base_file)))
+                proc = subprocess.run(
+                    [sys.executable, "-c", adapted],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertLess(len(proc.stdout.encode("utf-8")), 90_000)
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertGreater(parsed["truncated_count"], 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

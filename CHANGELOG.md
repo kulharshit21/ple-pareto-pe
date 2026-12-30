@@ -1,6 +1,11 @@
 # Changelog
 
-Verified harness changes from the initial prototype through Wave 34. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+Verified harness changes from the initial prototype through Wave 35. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+
+## Wave 35 (Astra 6.3 Wave 34 counterexample fixes)
+- Propagated snapshot walk-limit (`walk_truncated`), serialized JSON byte-cap (`<= 70 KB` under the `100 KB` protocol `exec` cap), and transport truncation (`res.get("truncated")`) as `[L1_UNCHECKED]` in `tools/pe_gate.py` so oversized workspaces can never silently pass L1.
+- Anchored negated clean phrases in `parse_pe_verdict()` to end-of-clause/line punctuation and rejected defect/error/missing statements on subsequent lines (closing `PASS - no issues resolved`, `PASS - no errors were corrected`, and `PASS\nMissing workbook` while preserving `PASS - no issues`).
+- Added exact counterexample regression tests (`24/24` passing).
 
 ## Wave 34 (Astra 6.3 red-team P1 fixes)
 - Prioritized deliverable paths and batched Layer 1 file verification in chunks of `80` (raising snapshot cap `120 -> 400` and reporting `[L1_UNCHECKED]` for any time-budget-skipped or snapshot-truncated paths so an 81st+ empty deliverable is never silently skipped).

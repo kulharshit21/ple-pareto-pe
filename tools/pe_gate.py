@@ -43,7 +43,10 @@ for r in cand_roots:
             seen_inodes.add(k)
             roots.append(r)
 snap = {}
+walk_truncated = False
 for root in roots:
+    if walk_truncated:
+        break
     for dp, dns, fns in os.walk(root):
         try:
             st_d = os.stat(dp)
@@ -56,8 +59,12 @@ for root in roots:
             pass
         dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
         if time.monotonic() - t0 > 10.0 or len(snap) >= 3000:
+            walk_truncated = True
             break
         for fn in fns:
+            if len(snap) >= 3000:
+                walk_truncated = True
+                break
             if fn.startswith("."):
                 continue
             p = os.path.join(dp, fn)
@@ -66,6 +73,8 @@ for root in roots:
                 snap[p] = {"size": int(st.st_size), "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))}
             except OSError:
                 pass
+        if walk_truncated:
+            break
 
 base_path = "/tmp/_ple_runtime/baseline_snapshot.json"
 if os.path.isfile(base_path):
@@ -85,14 +94,24 @@ if os.path.isfile(base_path):
                 p,
             )
         )
-        trunc = max(0, len(changed) - 400)
-        print(json.dumps({"diff_mode": True, "changed": changed[:400], "truncated_count": trunc}, separators=(",", ":")))
+        out_changed = []
+        est_bytes = 256
+        for cp in changed:
+            if len(out_changed) >= 400:
+                break
+            cp_bytes = len(json.dumps(cp)) + 2
+            if out_changed and est_bytes + cp_bytes > 70000:
+                break
+            out_changed.append(cp)
+            est_bytes += cp_bytes
+        trunc = max(0, len(changed) - len(out_changed))
+        print(json.dumps({"diff_mode": True, "changed": out_changed, "truncated_count": trunc, "walk_truncated": walk_truncated}, separators=(",", ":")))
         raise SystemExit(0)
     except SystemExit:
         raise
     except Exception:
         pass
-print(json.dumps({"diff_mode": False, "snap": snap}, separators=(",", ":")))
+print(json.dumps({"diff_mode": False, "snap": snap, "walk_truncated": walk_truncated}, separators=(",", ":")))
 """
 
 _L1_CHECK_FILES_SCRIPT = r"""
@@ -643,6 +662,17 @@ PE_SYSTEM_PROMPT = (
 )
 
 
+_NEGATED_CLEAN_RE = re.compile(
+    r"\b(?:no|zero|without|0)\s+"
+    r"(?:(?:open|remaining|critical|blocking|major|minor|unresolved|concrete|actionable|material|known|further)\s+)*"
+    r"(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|"
+    r"missing(?:\s+(?:items?|files?|deliverables?|statements?|sections?|data|records?|requirements?|values?))?)"
+    r"(?:\s+(?:found|detected|observed|identified|noted|remain(?:ing)?|present))?"
+    r"(?=\s*(?:$|[,;.)\]\u2013\u2014-]))",
+    flags=re.IGNORECASE,
+)
+
+
 def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
     """Parse PE review response into `(passed, issue_lines)` handling Markdown prefixes cleanly."""
     clean = (text or "").strip()
@@ -650,20 +680,30 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
         return False, ["PE reviewer returned an empty verdict; verify deliverables explicitly and output PASS or FAIL."]
     first_line = clean.splitlines()[0].strip()
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
-        first_line_check = re.sub(
-            r"\b(?:no|zero|without|0)\s+(?:(?:open|remaining|critical|blocking|major|minor|unresolved|concrete|actionable|material|known|further)\s+)*(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|missing(?:\s+(?:items?|files?|deliverables?|statements?|sections?|data|records?|requirements?|values?))?)\b",
-            "",
-            first_line,
-            flags=re.IGNORECASE,
-        )
+        first_line_check = _NEGATED_CLEAN_RE.sub("", first_line)
         if re.search(
-            r"\b(?:FAIL|issue|issues|defect|defects|discrepanc\w*|error|errors|missing|not\s+pass\w*|incomplete|except|but|however)\b",
+            r"\b(?:FAIL|issue|issues|defect|defects|discrepanc\w*|error|errors|missing|not\s+pass\w*|incomplete|unresolved|unfixed|unaddressed|unverified|except|but|however)\b",
             first_line_check,
             flags=re.IGNORECASE,
         ):
             return False, [first_line]
-        rest = "\n".join(clean.splitlines()[1:])
-        if not re.search(r"(?im)^\s*(?:[*#_`>-]*\s*)?(?:verdict\s*:\s*)?FAIL\b", rest):
+        bad_rest = False
+        for rln in clean.splitlines()[1:]:
+            rln_s = rln.strip()
+            if not rln_s:
+                continue
+            if re.match(r"^(?:[*#_`>-]*\s*)?(?:verdict\s*:\s*)?FAIL\b", rln_s, flags=re.IGNORECASE):
+                bad_rest = True
+                break
+            rln_clean = _NEGATED_CLEAN_RE.sub("", rln_s)
+            if re.match(
+                r"^(?:[*#_`>-]*\s*)(?:\d+[.)]\s*)?(?:verdict\s*:\s*)?(?:(?:no|zero|0)\s+)?(?:FAIL|MISSING|ERROR|ERRORS|DEFECT|DEFECTS|ISSUE|ISSUES|DISCREPANC(?:Y|IES)|VIOLATION|VIOLATIONS|BROKEN|CORRUPT|INCOMPLETE|UNVERIFIED|UNRESOLVED)\b",
+                rln_clean,
+                flags=re.IGNORECASE,
+            ):
+                bad_rest = True
+                break
+        if not bad_rest:
             return True, []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     issues = [
@@ -683,15 +723,23 @@ def filter_readonly_mcp_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str,
     return ro
 
 
-async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -> dict[str, dict[str, int]]:
+async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -> dict[str, Any]:
     """Capture workspace path -> {size, mtime_ns} snapshot in task container."""
     cmd = "python3 - <<'__PLE_SNAP_EOF__'\n" + _SNAPSHOT_ONLY_SCRIPT + "\n__PLE_SNAP_EOF__\n"
     res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
+    transport_truncated = bool(isinstance(res, dict) and res.get("truncated"))
     if not exec_succeeded(res):
+        if transport_truncated:
+            return {"diff_mode": False, "snap": {}, "transport_truncated": True, "walk_truncated": False}
         return {}
     try:
-        return parse_last_json(exec_output(res), dict)
+        parsed = parse_last_json(exec_output(res), dict)
+        if transport_truncated:
+            parsed["transport_truncated"] = True
+        return parsed
     except Exception:
+        if transport_truncated:
+            return {"diff_mode": False, "snap": {}, "transport_truncated": True, "walk_truncated": False}
         return {}
 
 
@@ -783,6 +831,11 @@ async def run_layer1_audit(
     """
     raw_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
     truncated_count = 0
+    walk_truncated = False
+    transport_truncated = False
+    if isinstance(raw_snap, dict):
+        walk_truncated = bool(raw_snap.get("walk_truncated"))
+        transport_truncated = bool(raw_snap.get("transport_truncated"))
     if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
         changed = list(raw_snap.get("changed") or [])
         truncated_count = int(raw_snap.get("truncated_count") or 0)
@@ -804,12 +857,22 @@ async def run_layer1_audit(
                 or ps.lower().endswith(deliverable_exts)
             )
         changed = sorted(changed, key=lambda p: (0 if _is_deliv(p) else 1, str(p)))
+    if transport_truncated:
+        issues.append(
+            "[L1_UNCHECKED] Snapshot exec output was truncated by transport limit (status: unchecked); "
+            "verify deliverables directly via bash before finishing."
+        )
+    if walk_truncated:
+        issues.append(
+            "[L1_UNCHECKED] Snapshot directory walk hit scan limit (status: unchecked); "
+            "some workspace files may not have been scanned."
+        )
     if truncated_count > 0:
         issues.append(
-            f"[L1_UNCHECKED] Snapshot diff capped at 400 changed files ({truncated_count} omitted; status: unchecked)."
+            f"[L1_UNCHECKED] Snapshot diff capped by count/byte limit ({truncated_count} omitted; status: unchecked)."
         )
     if require_deliverables:
-        if not changed:
+        if not changed and not (transport_truncated or walk_truncated):
             wd_hint = (workdir.rstrip("/") + "/output/") if workdir else "output/"
             issues.append(
                 "No modified or newly created deliverable files were detected inside task workdir. "
