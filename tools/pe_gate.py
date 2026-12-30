@@ -78,7 +78,15 @@ if os.path.isfile(base_path):
             prev = base.get(p)
             if prev is None or prev.get("size") != meta.get("size") or prev.get("mtime_ns") != meta.get("mtime_ns"):
                 changed.append(p)
-        print(json.dumps({"diff_mode": True, "changed": changed[:120]}, separators=(",", ":")))
+        deliv_exts = (".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".ifc", ".dxf", ".zip", ".json", ".md", ".csv", ".txt")
+        changed.sort(
+            key=lambda p: (
+                0 if ("/output/" in p.replace("\\", "/") or "/submission/" in p.replace("\\", "/") or p.lower().endswith(deliv_exts)) else 1,
+                p,
+            )
+        )
+        trunc = max(0, len(changed) - 400)
+        print(json.dumps({"diff_mode": True, "changed": changed[:400], "truncated_count": trunc}, separators=(",", ":")))
         raise SystemExit(0)
     except SystemExit:
         raise
@@ -95,9 +103,12 @@ t0 = time.monotonic()
 paths = json.loads(sys.argv[1])
 expected_zip_members = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
 require_ifc4 = (sys.argv[3] == "1") if len(sys.argv) > 3 else False
+run_scripts = (sys.argv[4] == "1") if len(sys.argv) > 4 else True
 checked_labels = set()
 err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!")
 issues = []
+skipped_items = []
+skipped_scripts = []
 
 def _xlsx_shared_strings(zf):
     shared = []
@@ -142,7 +153,11 @@ def _xlsx_sheet_error_token(xml_bytes, shared):
         return None
 
 def _check_one(p, label):
-    if time.monotonic() - t0 > 22.0 or not os.path.isfile(p):
+    if time.monotonic() - t0 > 22.0:
+        if label not in checked_labels and label not in skipped_items:
+            skipped_items.append(label)
+        return
+    if not os.path.isfile(p):
         return
     if label in checked_labels:
         return
@@ -209,6 +224,14 @@ def _check_one(p, label):
                 "graders execute deliverable scripts in an isolated directory without it; inline pure Python / preinstalled package logic instead."
             )
         if (
+            py_ok
+            and "!/" not in label
+            and is_entry
+            and ("/output/" in p_norm or "/submission/" in p_norm)
+            and not run_scripts
+        ):
+            skipped_scripts.append(label)
+        elif (
             py_ok
             and "!/" not in label
             and is_entry
@@ -579,7 +602,7 @@ def _check_one(p, label):
 for path_item in paths:
     _check_one(path_item, path_item)
 
-print(json.dumps({"ok": len(issues) == 0, "issues": issues}))
+print(json.dumps({"ok": len(issues) == 0, "issues": issues, "skipped": skipped_items, "skipped_scripts": skipped_scripts}))
 """
 
 READ_ONLY_MCP_NAME_RE = re.compile(
@@ -627,9 +650,15 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
         return False, ["PE reviewer returned an empty verdict; verify deliverables explicitly and output PASS or FAIL."]
     first_line = clean.splitlines()[0].strip()
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
+        first_line_check = re.sub(
+            r"\b(?:no|zero|without|0)\s+(?:(?:open|remaining|critical|blocking|major|minor|unresolved|concrete|actionable|material|known|further)\s+)*(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|missing(?:\s+(?:items?|files?|deliverables?|statements?|sections?|data|records?|requirements?|values?))?)\b",
+            "",
+            first_line,
+            flags=re.IGNORECASE,
+        )
         if re.search(
             r"\b(?:FAIL|issue|issues|defect|defects|discrepanc\w*|error|errors|missing|not\s+pass\w*|incomplete|except|but|however)\b",
-            first_line,
+            first_line_check,
             flags=re.IGNORECASE,
         ):
             return False, [first_line]
@@ -753,8 +782,10 @@ async def run_layer1_audit(
     Returns: `(passed, issues, changed_paths)`.
     """
     raw_snap = await collect_snapshot(session, timeout_sec=min(20, timeout_sec))
+    truncated_count = 0
     if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
         changed = list(raw_snap.get("changed") or [])
+        truncated_count = int(raw_snap.get("truncated_count") or 0)
     else:
         snap_map = raw_snap.get("snap", raw_snap) if isinstance(raw_snap, dict) else {}
         changed = diff_snapshot(baseline_snapshot, snap_map)
@@ -763,6 +794,20 @@ async def run_layer1_audit(
     deliverable_exts = (
         ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".ifc", ".dxf", ".zip", ".json", ".md", ".csv", ".txt"
     )
+    if changed:
+        def _is_deliv(path_obj: Any) -> bool:
+            ps = str(path_obj)
+            p_norm = ps.replace("\\", "/")
+            return (not ps.startswith("!")) and (
+                "/output/" in p_norm
+                or "/submission/" in p_norm
+                or ps.lower().endswith(deliverable_exts)
+            )
+        changed = sorted(changed, key=lambda p: (0 if _is_deliv(p) else 1, str(p)))
+    if truncated_count > 0:
+        issues.append(
+            f"[L1_UNCHECKED] Snapshot diff capped at 400 changed files ({truncated_count} omitted; status: unchecked)."
+        )
     if require_deliverables:
         if not changed:
             wd_hint = (workdir.rstrip("/") + "/output/") if workdir else "output/"
@@ -788,32 +833,56 @@ async def run_layer1_audit(
                 )
 
     if changed:
-        cmd = (
-            f"python3 - {shlex.quote(json.dumps(changed[:80]))} {shlex.quote(json.dumps(expected_zip_members or []))} "
-            f"{shlex.quote('1' if require_ifc4 else '0')} <<'__PLE_L1_EOF__'\n"
-            + _L1_CHECK_FILES_SCRIPT
-            + "\n__PLE_L1_EOF__\n"
-        )
-        res = await session.exec(cmd, timeout_sec=timeout_sec)
-        if not exec_succeeded(res):
-            # Retry transient L1 checker failure/timeout once before recording unchecked.
+        for idx in range(0, len(changed), 80):
+            batch = changed[idx : idx + 80]
+            cmd = (
+                f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
+                f"{shlex.quote('1' if require_ifc4 else '0')} 1 <<'__PLE_L1_EOF__'\n"
+                + _L1_CHECK_FILES_SCRIPT
+                + "\n__PLE_L1_EOF__\n"
+            )
             res = await session.exec(cmd, timeout_sec=timeout_sec)
-        if exec_succeeded(res):
-            try:
-                parsed = parse_last_json(exec_output(res), dict)
-                issues.extend(parsed.get("issues") or [])
-            except Exception as exc:
-                issues.append(f"[L1_UNCHECKED] L1 audit parse warning (status: unchecked): {exc}")
-        elif res.get("timed_out"):
-            issues.append(
-                f"[L1_UNCHECKED] Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
-                "verify deliverables directly via bash before finishing."
-            )
-        else:
-            issues.append(
-                f"[L1_UNCHECKED] Layer 1 deliverable audit failed to execute (exit_code={res.get('exit_code')}, status: unchecked); "
-                "verify deliverables directly via bash before finishing."
-            )
+            retried_no_scripts = False
+            if not exec_succeeded(res):
+                # Retry transient L1 checker failure/timeout once with script execution disabled
+                # so deliverable generators are never executed twice.
+                retried_no_scripts = True
+                cmd_retry = (
+                    f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
+                    f"{shlex.quote('1' if require_ifc4 else '0')} 0 <<'__PLE_L1_EOF__'\n"
+                    + _L1_CHECK_FILES_SCRIPT
+                    + "\n__PLE_L1_EOF__\n"
+                )
+                res = await session.exec(cmd_retry, timeout_sec=timeout_sec)
+            if exec_succeeded(res):
+                try:
+                    parsed = parse_last_json(exec_output(res), dict)
+                    issues.extend(parsed.get("issues") or [])
+                    skipped_batch = parsed.get("skipped") or []
+                    if skipped_batch:
+                        issues.append(
+                            f"[L1_UNCHECKED] Layer 1 time budget skipped {len(skipped_batch)} file(s) (status: unchecked): "
+                            + ", ".join(str(x) for x in skipped_batch[:5])
+                        )
+                    skipped_scr = parsed.get("skipped_scripts") or []
+                    if retried_no_scripts and skipped_scr:
+                        issues.append(
+                            f"[L1_UNCHECKED] Layer 1 retry skipped re-executing {len(skipped_scr)} script(s) "
+                            "to avoid duplicate side effects (status: unchecked): "
+                            + ", ".join(str(x) for x in skipped_scr[:5])
+                        )
+                except Exception as exc:
+                    issues.append(f"[L1_UNCHECKED] L1 audit parse warning (status: unchecked): {exc}")
+            elif res.get("timed_out"):
+                issues.append(
+                    f"[L1_UNCHECKED] Layer 1 deliverable audit timed out after {timeout_sec}s (status: unchecked); "
+                    "verify deliverables directly via bash before finishing."
+                )
+            else:
+                issues.append(
+                    f"[L1_UNCHECKED] Layer 1 deliverable audit failed to execute (exit_code={res.get('exit_code')}, status: unchecked); "
+                    "verify deliverables directly via bash before finishing."
+                )
 
     if ledger is not None:
         for fail_fact in ledger.unresolved_hard_constraints():

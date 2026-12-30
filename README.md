@@ -100,14 +100,14 @@ Every binary comparison in this sweep has `p >= 0.375`. Note that `no_ledger` di
 
 ## Verification
 
-Run the 21 offline unit, protocol, and Wave 32-33 regression tests (no Docker or API keys needed):
+Run the 23 offline unit, protocol, and Wave 32-34 regression tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
 python -B -m unittest discover -s tests -v
 ```
 
-Validate structure and exported artifacts with the official [`ple`](https://github.com/google-research/ple) kit (full Docker `kit check --cancel-test` on this exact Wave 32 commit should be run in a Docker-enabled Linux environment):
+Validate structure and exported artifacts with the official [`ple`](https://github.com/google-research/ple) kit (full Docker `kit check --cancel-test` on this exact Wave 34 commit should be run in a Docker-enabled Linux environment):
 
 ```bash
 uv run python -m kit validate ../ple-pareto-pe
@@ -117,7 +117,7 @@ uv run python -m kit check ../ple-pareto-pe --cancel-test
 
 ## Fair-play and artifact provenance
 
-- `submission.yaml` declares `google-cloud/gemini-4-neon` for Stage 2. On `gemini-4`, `harness.py` omits `reasoning_effort` when `effort_override == "DEFAULT"` so the gateway applies its confirmed native `xhigh` default (`770166#3573796`, Dec 21, 2026 UTC). Wave 31-33 hardening adds a `1200s` read timeout, `asyncio.wait_for()`, `finish_reason` and ambiguous `index=None` SSE retry, discarding `finish_reason="length"` turns before history append (never leaving unanswered `tool_calls`), central `PLE_MAX_TOTAL_TOKENS=94000000` preflight with no `wrapup` bypass, `allowed_tools` enforcement in read-only Layer 2, finite bounded numeric and crop-box parsing, anchored non-empty PE verdicts, L1 retry-once `[L1_UNCHECKED]` handling, unique-temp fresh-only IFC checks, and first-valid backup preservation.
+- `submission.yaml` declares `google-cloud/gemini-4-neon` for Stage 2. On `gemini-4`, `harness.py` omits `reasoning_effort` when `effort_override == "DEFAULT"` so the gateway applies its confirmed native `xhigh` default (`770166#3573796`, Dec 21, 2026 UTC). Wave 31-34 hardening adds a `1200s` read timeout, `asyncio.wait_for()`, `finish_reason` and ambiguous `index=None` SSE retry, discarding `finish_reason="length"` turns before history append (worker, L2, forced verdict, and compaction summaries), central `PLE_MAX_TOTAL_TOKENS=94000000` preflight with no `wrapup` bypass, `allowed_tools` enforcement in read-only Layer 2 (marking zero-read `PASS` as `SKIPPED`), finite bounded numeric and crop-box parsing, anchored PE verdicts allowing negated `"no issues"` phrases, deliverable-prioritized L1 batching across 81+ files with `[L1_UNCHECKED]` time/truncation reporting, no-replay L1 retries (`run_scripts=0`), unique-temp fresh-only IFC checks, first-valid backup preservation, and restore on mid-repair exceptions (skipping immediately on evaluator WS cancel).
 - Zero task-ID branching, zero hardcoded outputs, zero hosted search/code-execution tools, and zero runtime reads of `assets/`, `benchmarks/`, or `artifacts/`.
 - **`artifacts/` provenance (per `761330#3567268` on Dec 10, `767407#3573722` and `770166#3573796` on Dec 21, 2026 UTC):** `artifacts/` holds all 29 unmodified `eval/run.py` exports from `nim_8b5e_29` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, dev judge `nvidia/nemotron-3.5-super-vl-120b-a12b`, `manifest.json` commit `d000b7dad386271d3a9d96836e2417ebf1765db7`, which is not in public refs; `21/22` files match public `8b5e1ca`). `trajectory.json` files were cleanly removed (`584` task files / `107.81 MiB`; `587` total / `107.91 MiB` incl. root metadata). `kit artifacts` exits `0`: **24 usable, 5 empty** (`foundation-strategy`, `data-hall-device-takeoff`, `division-26-specifications`, `wind-diaphragm-shear`, `roof-deck-design`).
 - **App-fixture disclosure:** No personal Kaggle or API keys exist in this repository. An automated scan and `kit/check.py` `key_lines` flagged two distinct PEM private-key blocks inside four exported `.apps_data/wiki_js/wiki_dump.sql` snapshots (plus hash-like/DB fixtures inside `.apps_data/`). They remain untouched pending private host guidance under Rule B.4(b).
@@ -131,7 +131,7 @@ harness.py                # EngineeringAgent loop, SSE recovery, compaction, L2 
 taskbridge.py             # Official protocol bridge copied verbatim from google-research/ple
 requirements.txt          # Pinned minimal deps: openai, websockets, pillow, certifi
 tools/                    # Task-side manifest, ledger, vision, sandbox, and PE gate modules
-tests/                    # 21 offline unit, protocol, and Wave 32-33 regression tests
+tests/                    # 23 offline unit, protocol, and Wave 32-34 regression tests
 assets/                   # Cover, thumbnail, and Figures 1-3 (editorial drafting-sheet PNGs)
 benchmarks/               # Aggregate public dev metrics JSON (no task prompts or files)
 artifacts/                # 29/29 unmodified exports from nim_8b5e_29 (24 usable, 5 empty)

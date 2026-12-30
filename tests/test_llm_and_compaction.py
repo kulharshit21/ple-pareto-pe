@@ -1093,6 +1093,162 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave34_compact_truncation_pe_zero_reads_and_restore_on_error(self) -> None:
+        async def _run() -> None:
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://mock/v1",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=False,
+                enable_vision=False,
+                enable_sandbox=False,
+                enable_pe_mode="1",
+                enable_cache=True,
+                enable_obs_mask=False,
+                max_pe_reviews=1,
+                max_l1_retries=0,
+                max_worker_turns=10,
+                pe_max_turns=2,
+                tool_result_chars=1000,
+                keep_recent_results=2,
+                max_images=2,
+                finish_margin_sec=10,
+                pe_cutoff_sec=10,
+            )
+
+            # 1) Truncated compaction summary is discarded before entering history
+            ag_c = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+            ag_c.compact_at_tokens = 20_000
+            msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+            for i in range(10):
+                msgs.append({"role": "assistant", "content": f"step {i} " + ("x" * 2000)})
+                msgs.append({"role": "user", "content": f"ok {i}"})
+
+            async def _cut_sum(messages, tools, *, role_label="compact", update_final=False):
+                return harness.LLMReply(content="PARTIAL_NUMBER=1234", finish_reason="length")
+
+            ag_c.complete = _cut_sum  # type: ignore[method-assign]
+            did = await ag_c.compact(msgs, force=True)
+            self.assertTrue(did)
+            compacted_txt = str(msgs[2]["content"])
+            self.assertNotIn("PARTIAL_NUMBER=1234", compacted_txt)
+            self.assertIn("discarded", compacted_txt)
+
+            # 2) L2 PE reviewer PASS with zero successful reads on final turn -> SKIPPED
+            ag_p1 = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+            p1_n = {"n": 0}
+
+            async def _p1_complete(messages, tools, *, role_label="pe", update_final=False):
+                p1_n["n"] += 1
+                if p1_n["n"] == 1:
+                    return harness.LLMReply(
+                        content="checking",
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/missing"}'}}],
+                    )
+                return harness.LLMReply(content="PASS", finish_reason="stop")
+
+            async def _p1_tool(name, raw_args, **kwargs):
+                return '{"ok": false, "error": "not found"}', None
+
+            ag_p1.complete = _p1_complete  # type: ignore[method-assign]
+            ag_p1.run_tool = _p1_tool  # type: ignore[method-assign]
+            await ag_p1._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+            self.assertTrue(ag_p1._last_pe_skipped)
+
+            # 3) Forced text-only verdict PASS with zero successful reads -> SKIPPED
+            cfg_f = harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": 1})
+            ag_p2 = harness.EngineeringAgent(_FakeSession(), cfg_f, client=object())  # type: ignore[arg-type]
+            p2_n = {"n": 0}
+
+            async def _p2_complete(messages, tools, *, role_label="pe", update_final=False):
+                p2_n["n"] += 1
+                if p2_n["n"] == 1:
+                    return harness.LLMReply(
+                        content="checking",
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "r2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/missing"}'}}],
+                    )
+                return harness.LLMReply(content="PASS - no issues", finish_reason="stop")
+
+            ag_p2.complete = _p2_complete  # type: ignore[method-assign]
+            ag_p2.run_tool = _p1_tool  # type: ignore[method-assign]
+            await ag_p2._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+            self.assertTrue(ag_p2._last_pe_skipped)
+
+            # 4) Exception mid-repair invokes restore_zero_byte_deliverables; WS cancel skips immediately
+            from unittest import mock
+
+            class _ErrSess(_FakeSession):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.cancelled = asyncio.Event()
+
+            err_sess = _ErrSess()
+            ag_e = harness.EngineeringAgent(err_sess, cfg, client=object())  # type: ignore[arg-type]
+            e_n = {"n": 0}
+
+            async def _e_complete(messages, tools, *, role_label="worker", update_final=True):
+                e_n["n"] += 1
+                if e_n["n"] == 1:
+                    return harness.LLMReply(content="done", finish_reason="stop")
+                raise RuntimeError("boom mid-repair")
+
+            ag_e.complete = _e_complete  # type: ignore[method-assign]
+
+            async def _fake_l1(*args, **kwargs):
+                return True, [], ["/app/output/report.md"]
+
+            async def _fake_backup(*args, **kwargs):
+                return ["/app/output/report.md"]
+
+            async def _fake_pe(self_arg, *args, **kwargs):
+                self_arg._last_pe_skipped = False
+                return False, ["Fix table"]
+
+            restored_calls: list[int] = []
+
+            async def _fake_restore(*args, **kwargs):
+                restored_calls.append(1)
+                return ["/app/output/report.md"]
+
+            with (
+                mock.patch.object(harness, "run_layer1_audit", _fake_l1),
+                mock.patch.object(harness, "backup_deliverables", _fake_backup),
+                mock.patch.object(harness, "restore_zero_byte_deliverables", _fake_restore),
+                mock.patch.object(harness.EngineeringAgent, "_run_layer2_pe_review", _fake_pe),
+            ):
+                with self.assertRaises(RuntimeError):
+                    await ag_e.solve()
+            self.assertEqual(len(restored_calls), 1)
+
+            # Evaluator WebSocket cancel (cancelled Event set) skips restore immediately
+            can_sess = _ErrSess()
+            ag_can = harness.EngineeringAgent(can_sess, cfg, client=object())  # type: ignore[arg-type]
+            c_n = {"n": 0}
+
+            async def _c_complete(messages, tools, *, role_label="worker", update_final=True):
+                c_n["n"] += 1
+                if c_n["n"] == 1:
+                    return harness.LLMReply(content="done", finish_reason="stop")
+                can_sess.cancelled.set()
+                raise harness.taskbridge.Cancelled()
+
+            ag_can.complete = _c_complete  # type: ignore[method-assign]
+            restored_calls.clear()
+            with (
+                mock.patch.object(harness, "run_layer1_audit", _fake_l1),
+                mock.patch.object(harness, "backup_deliverables", _fake_backup),
+                mock.patch.object(harness, "restore_zero_byte_deliverables", _fake_restore),
+                mock.patch.object(harness.EngineeringAgent, "_run_layer2_pe_review", _fake_pe),
+            ):
+                with self.assertRaises(harness.taskbridge.Cancelled):
+                    await ag_can.solve()
+            self.assertEqual(len(restored_calls), 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,15 @@
 # Changelog
 
-Verified harness changes from the initial prototype through Wave 32. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+Verified harness changes from the initial prototype through Wave 34. Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+
+## Wave 34 (Astra 6.3 red-team P1 fixes)
+- Prioritized deliverable paths and batched Layer 1 file verification in chunks of `80` (raising snapshot cap `120 -> 400` and reporting `[L1_UNCHECKED]` for any time-budget-skipped or snapshot-truncated paths so an 81st+ empty deliverable is never silently skipped).
+- Disabled deliverable `.py` script execution (`run_scripts=0`) during transient Layer 1 retries so generators are never executed twice, emitting `[L1_UNCHECKED]` for skipped script re-checks.
+- Prevented Layer 2 PE reviewer from issuing an uninspected `PASS` when `pe_read_calls == 0` on the final turn or forced text-only verdict (now records `verdict=SKIPPED`).
+- Discarded `finish_reason="length"` compaction summaries in `compact()` instead of injecting truncated values into `<compacted_context>`.
+- Updated `parse_pe_verdict()` to strip negated clean phrases (`no issues`, `zero errors`, `no missing files`, etc.) before adverse-keyword checks while still rejecting real contradictions (`PASS/FAIL`, `PASS with issues`, `PASS - no issues, however ...`, `PASS\nFAIL:`).
+- Invoked bounded `restore_zero_byte_deliverables()` on mid-repair `Exception` and reachable `CancelledError` paths in `solve()` while skipping immediately when the evaluator WebSocket `cancelled` event is already set.
+- Synced stale `Wave 32` / `19 tests` labels in docs and added regression tests (`23/23` passing).
 
 ## Wave 33 (Final Astra audit fixes)
 - Fixed truncated-turn history defect (`finish_reason="length"`) in both worker and Layer 2 PE reviewer loops: incomplete assistant turns are now discarded before appending to conversation history (never leaving unanswered `tool_calls` in the next outbound request or promoting cut-off text/summaries or truncated `PASS` verdicts); forced PE verdicts ending on `length` now record `verdict=SKIPPED`.

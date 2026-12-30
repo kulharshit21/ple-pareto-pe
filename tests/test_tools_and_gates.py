@@ -951,6 +951,120 @@ class TestToolsAndGates(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave34_l1_batching_no_replay_and_negated_pass(self) -> None:
+        # 1) Negated clean PASS phrasing accepted; genuine contradictions still rejected
+        for ok_pass in (
+            "PASS - no issues",
+            "PASS (zero errors, no missing files)",
+            "PASS - no remaining defects.",
+            "Verdict: PASS — without issues",
+        ):
+            self.assertEqual(pe_gate.parse_pe_verdict(ok_pass), (True, []), msg=ok_pass)
+        for bad_pass in (
+            "PASS/FAIL",
+            "PASS with issues",
+            "PASS - missing calibration table",
+            "PASS - no issues, however unit error",
+            "PASS - not passing",
+            "PASS\nFAIL: bad bolt size",
+        ):
+            self.assertFalse(pe_gate.parse_pe_verdict(bad_pass)[0], msg=bad_pass)
+
+        # 2) L1 checks ALL 81+ files (no silent drop of 81st empty deliverable)
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                out_dir = root / "output"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                files: list[str] = []
+                for i in range(80):
+                    fp = out_dir / f"doc_{i:03d}.txt"
+                    fp.write_text("ok content\n", encoding="utf-8")
+                    files.append(str(fp))
+                empty_81 = out_dir / "zzz_empty_81.txt"
+                empty_81.write_text("", encoding="utf-8")
+                files.append(str(empty_81))
+
+                class _BatchSess:
+                    def __init__(self) -> None:
+                        self.batch_calls = 0
+
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        if "err_tokens" not in cmd:
+                            return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": files})}
+                        self.batch_calls += 1
+                        import shlex
+                        header = cmd.splitlines()[0]
+                        toks = shlex.split(header)
+                        script = cmd.split("\n", 1)[1].rsplit("\n__PLE_L1_EOF__", 1)[0]
+                        proc = subprocess.run(
+                            [sys.executable, "-", toks[2], toks[3], toks[4], toks[5]],
+                            input=script,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr, "timed_out": False}
+
+                bs = _BatchSess()
+                ok_b, issues_b, _ = await pe_gate.run_layer1_audit(bs, {}, None, workdir=str(root))  # type: ignore[arg-type]
+                self.assertEqual(bs.batch_calls, 2)
+                self.assertFalse(ok_b)
+                self.assertTrue(any("zzz_empty_81.txt" in it and "0-byte" in it for it in issues_b), msg=issues_b)
+
+                # 3) Transient L1 failure retry disables script execution so generators never run twice
+                counter_file = root / "runs.txt"
+                counter_file.write_text("", encoding="utf-8")
+                gen_py = out_dir / "solution.py"
+                gen_py.write_text(
+                    f"with open({str(counter_file)!r}, 'a', encoding='utf-8') as f: f.write('x')\n",
+                    encoding="utf-8",
+                )
+
+                class _NoReplaySess:
+                    def __init__(self) -> None:
+                        self.l1_calls = 0
+
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        if "err_tokens" not in cmd:
+                            return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": [str(gen_py)]})}
+                        self.l1_calls += 1
+                        import shlex
+                        header = cmd.splitlines()[0]
+                        toks = shlex.split(header)
+                        script = cmd.split("\n", 1)[1].rsplit("\n__PLE_L1_EOF__", 1)[0]
+                        proc = subprocess.run(
+                            [sys.executable, "-", toks[2], toks[3], toks[4], toks[5]],
+                            input=script,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        if self.l1_calls == 1:
+                            # Simulate transient runner timeout after script already ran once
+                            return {"exit_code": 137, "output": "", "timed_out": True}
+                        return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr, "timed_out": False}
+
+                nrs = _NoReplaySess()
+                ok_nr, issues_nr, _ = await pe_gate.run_layer1_audit(nrs, {}, None, workdir=str(root))  # type: ignore[arg-type]
+                self.assertEqual(nrs.l1_calls, 2)
+                self.assertEqual(counter_file.read_text(encoding="utf-8"), "x")
+                self.assertFalse(ok_nr)
+                self.assertTrue(any(it.startswith("[L1_UNCHECKED]") and "re-executing" in it for it in issues_nr), msg=issues_nr)
+
+                # 4) Snapshot truncation emits [L1_UNCHECKED]
+                class _TruncSess:
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        if "err_tokens" not in cmd:
+                            return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": [str(empty_81)], "truncated_count": 7})}
+                        return {"exit_code": 0, "output": json.dumps({"ok": True, "issues": [], "skipped": [], "skipped_scripts": []})}
+
+                ok_tr, issues_tr, _ = await pe_gate.run_layer1_audit(_TruncSess(), {}, None, workdir=str(root))  # type: ignore[arg-type]
+                self.assertFalse(ok_tr)
+                self.assertTrue(any("[L1_UNCHECKED]" in it and "7 omitted" in it for it in issues_tr), msg=issues_tr)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

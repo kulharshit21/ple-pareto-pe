@@ -1468,7 +1468,13 @@ class EngineeringAgent:
                     {"role": "user", "content": format_dropped_for_summary(dropped, max_chars=sum_cap)},
                 ]
                 sum_reply = await self.complete(sum_msgs, tools=None, role_label="compact", update_final=False)
-                summary_text = (sum_reply.content or "").strip()
+                if sum_reply.finish_reason == "length":
+                    summary_text = (
+                        f"[Compacted {len(dropped)} earlier messages; summary hit token length ceiling and was discarded. "
+                        "Verify exact values and constraints from the ledger and files on disk.]"
+                    )
+                else:
+                    summary_text = (sum_reply.content or "").strip()
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except _TokenBudgetReached:
@@ -1849,23 +1855,24 @@ class EngineeringAgent:
             if not reply.tool_calls:
                 verdict_pass, verdict_issues = parse_pe_verdict(reply.content)
                 usable_now = self.usable_time_left()
-                if (
-                    verdict_pass
-                    and pe_read_calls == 0
-                    and pe_turn < turn_cap - 1
-                    and turn_cap >= 3
-                    and (usable_now is None or usable_now > 45.0)
-                ):
-                    pe_msgs.append({
-                        "role": "user",
-                        "content": (
-                            "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
-                            "completing a successful inspection tool call (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
-                            "Read at least one deliverable/source file on disk to verify values "
-                            "and formatting before issuing a PASS verdict."
-                        ),
-                    })
-                    continue
+                if verdict_pass and pe_read_calls == 0:
+                    if (
+                        pe_turn < turn_cap - 1
+                        and turn_cap >= 3
+                        and (usable_now is None or usable_now > 45.0)
+                    ):
+                        pe_msgs.append({
+                            "role": "user",
+                            "content": (
+                                "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
+                                "completing a successful inspection tool call (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
+                                "Read at least one deliverable/source file on disk to verify values "
+                                "and formatting before issuing a PASS verdict."
+                            ),
+                        })
+                        continue
+                    self._last_pe_skipped = True
+                    return True, []
                 return verdict_pass, verdict_issues
 
             pending_imgs: list[PendingImage] = []
@@ -1924,7 +1931,11 @@ class EngineeringAgent:
             if final_reply.finish_reason == "length":
                 self._last_pe_skipped = True
                 return True, []
-            return parse_pe_verdict(final_reply.content)
+            final_pass, final_issues = parse_pe_verdict(final_reply.content)
+            if final_pass and pe_read_calls == 0:
+                self._last_pe_skipped = True
+                return True, []
+            return final_pass, final_issues
 
         self._last_pe_skipped = True
         return True, []
@@ -2005,6 +2016,26 @@ class EngineeringAgent:
         same_tool_streak = 0
         end_reason = "completed"
         last_summary = "No verified output generated yet."
+
+        restored_once = False
+
+        async def _restore_if_reachable(timeout_s: int) -> None:
+            nonlocal restored_once
+            if not backed_up or restored_once:
+                return
+            cancelled_ev = getattr(self.session, "cancelled", None)
+            if cancelled_ev is not None and cancelled_ev.is_set():
+                return
+            restored_once = True
+            try:
+                restored = await asyncio.wait_for(
+                    restore_zero_byte_deliverables(self.session, timeout_sec=timeout_s),
+                    timeout=float(timeout_s + 2),
+                )
+                if restored:
+                    await self.session.log(f"Restored pre-repair deliverables: {restored}")
+            except (taskbridge.Cancelled, asyncio.CancelledError, Exception):
+                pass
 
         try:
             while True:
@@ -2318,20 +2349,16 @@ class EngineeringAgent:
                 end_reason = "completed"
                 break
         except (taskbridge.Cancelled, asyncio.CancelledError):
+            await _restore_if_reachable(5)
             raise
         except Exception:
+            await _restore_if_reachable(10)
             wall = round(time.monotonic() - self.t_start, 2)
             await emit_telem(self.session, "end", reason="error", total_turns=self.turns, wall_sec=wall)
             raise
 
         # Restore backup if a deadline interrupted mid-repair leaving a 0-byte deliverable.
-        if backed_up:
-            try:
-                restored = await restore_zero_byte_deliverables(self.session, timeout_sec=15)
-                if restored:
-                    await self.session.log(f"Restored pre-repair deliverables: {restored}")
-            except Exception:
-                pass
+        await _restore_if_reachable(15)
 
         wall = round(time.monotonic() - self.t_start, 2)
         await emit_telem(self.session, "end", reason=end_reason, total_turns=self.turns, wall_sec=wall)
