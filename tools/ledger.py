@@ -97,14 +97,14 @@ class FactLedger:
         for i, id_a in enumerate(self._order):
             fa = self._facts[id_a]
             pa = fa["parameter"].strip().lower()
-            ua = fa["unit"].strip().lower()
+            ua = " ".join(fa["unit"].split())
             for id_b in self._order[i + 1 :]:
                 fb = self._facts[id_b]
                 if fb["parameter"].strip().lower() != pa:
                     continue
-                ub = fb["unit"].strip().lower()
+                ub = " ".join(fb["unit"].split())
                 val_diff = fa["value"] != fb["value"]
-                unit_diff = bool(ua and ub and ua != ub)
+                unit_diff = ua != ub
                 if val_diff or unit_diff:
                     fa["conflicts"].append({
                         "other_id": id_b,

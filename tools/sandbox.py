@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import unicodedata
 import zipfile
 from xml.etree import ElementTree as ET
 
@@ -726,15 +727,23 @@ def _col_sort_key(ref: str) -> tuple[int, str]:
     return (int(row_str), f"{col_num:06d}")
 
 
-def _extract_docx_lines(raw: bytes) -> list[str]:
-    """Extract DOCX paragraphs, tables, and media counts using pure stdlib."""
-    out: list[str] = []
+def has_substantive_text(text: str) -> bool:
+    """Return True when text contains at least one non-whitespace, non-format character (ignores BOM/ZW)."""
+    for ch in text or "":
+        if not ch.isspace() and unicodedata.category(ch) != "Cf":
+            return True
+    return False
+
+
+def _extract_docx_tagged(raw: bytes) -> list[tuple[bool, str]]:
+    """Extract DOCX lines tagged as (is_substantive, line_text) using pure stdlib."""
+    out: list[tuple[bool, str]] = []
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         names = set(zf.namelist())
         media = [n for n in names if n.startswith("word/media/")]
         if "word/document.xml" not in names:
-            return ["[Invalid DOCX: missing word/document.xml]"]
-        out.append(f"[DOCX Archive: {len(media)} media file(s)]")
+            return [(False, "[Invalid DOCX: missing word/document.xml]")]
+        out.append((False, f"[DOCX Archive: {len(media)} media file(s)]"))
         xml_targets = [n for n in sorted(names) if re.match(r"^word/(?:document|header\d*|footer\d*)\.xml$", n)]
         # Put document.xml first
         if "word/document.xml" in xml_targets:
@@ -743,14 +752,14 @@ def _extract_docx_lines(raw: bytes) -> list[str]:
         for target in xml_targets:
             root = ET.fromstring(zf.read(target))
             if target != "word/document.xml":
-                out.append(f"--- {target} ---")
+                out.append((False, f"--- {target} ---"))
             container = next((e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "body"), root)
             for child in list(container):
                 ctag = child.tag.rsplit("}", 1)[-1]
                 if ctag == "p":
                     txt = "".join(t.text for t in child.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
                     if txt:
-                        out.append(txt)
+                        out.append((has_substantive_text(txt), txt))
                 elif ctag == "tbl":
                     for tr in child:
                         if tr.tag.rsplit("}", 1)[-1] != "tr":
@@ -761,19 +770,24 @@ def _extract_docx_lines(raw: bytes) -> list[str]:
                             if tc.tag.rsplit("}", 1)[-1] == "tc"
                         ]
                         if any(cells):
-                            out.append("| " + " | ".join(cells) + " |")
+                            out.append((any(has_substantive_text(c) for c in cells), "| " + " | ".join(cells) + " |"))
                 elif ctag == "sdt":
                     for p in child.iter():
                         if p.tag.rsplit("}", 1)[-1] == "p":
                             txt = "".join(t.text for t in p.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
                             if txt:
-                                out.append(txt)
+                                out.append((has_substantive_text(txt), txt))
     return out
 
 
-def _extract_xlsx_lines(raw: bytes) -> list[str]:
-    """Extract XLSX/XLSM sheet structure, formulas, cached values, and error flags using stdlib."""
-    out: list[str] = []
+def _extract_docx_lines(raw: bytes) -> list[str]:
+    """Extract DOCX paragraphs, tables, and media counts using pure stdlib."""
+    return [ln for _, ln in _extract_docx_tagged(raw)]
+
+
+def _extract_xlsx_tagged(raw: bytes) -> list[tuple[bool, str]]:
+    """Extract XLSX/XLSM lines tagged as (is_substantive, line_text) using pure stdlib."""
+    out: list[tuple[bool, str]] = []
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         names = set(zf.namelist())
         shared: list[str] = []
@@ -811,9 +825,9 @@ def _extract_xlsx_lines(raw: bytes) -> list[str]:
         if not sheet_entries:
             sheet_entries = [(os.path.basename(n), n) for n in sorted(names) if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)]
 
-        out.append(f"[XLSX Workbook: {len(sheet_entries)} sheet(s)]")
+        out.append((False, f"[XLSX Workbook: {len(sheet_entries)} sheet(s)]"))
         for sname, sp in sheet_entries:
-            out.append(f"=== Sheet: {sname} ({sp}) ===")
+            out.append((False, f"=== Sheet: {sname} ({sp}) ==="))
             ws_root = ET.fromstring(zf.read(sp))
             rows_seen = 0
             for c in ws_root.iter():
@@ -846,65 +860,88 @@ def _extract_xlsx_lines(raw: bytes) -> list[str]:
                     cell_txt = f"  {ref}: ={formula} [val={val_disp or 'UNCACHED'}]{err_flag}"
                 else:
                     cell_txt = f"  {ref}: {val_disp}{err_flag}"
-                out.append(cell_txt)
+                is_sub = has_substantive_text(formula) or has_substantive_text(val_disp)
+                out.append((is_sub, cell_txt))
                 rows_seen += 1
                 if rows_seen >= 600:
-                    out.append("  ... [sheet preview truncated at 600 non-empty cells] ...")
+                    out.append((False, "  ... [sheet preview truncated at 600 non-empty cells] ..."))
                     break
     return out
 
 
-def _extract_pptx_lines(raw: bytes) -> list[str]:
-    """Extract PPTX slide text runs in slide order using stdlib."""
-    out: list[str] = []
+def _extract_xlsx_lines(raw: bytes) -> list[str]:
+    """Extract XLSX/XLSM sheet structure, formulas, cached values, and error flags using stdlib."""
+    return [ln for _, ln in _extract_xlsx_tagged(raw)]
+
+
+def _extract_pptx_tagged(raw: bytes) -> list[tuple[bool, str]]:
+    """Extract PPTX lines tagged as (is_substantive, line_text) using pure stdlib."""
+    out: list[tuple[bool, str]] = []
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         slides = sorted(
             [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
             key=lambda p: int(re.search(r"slide(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
         )
-        out.append(f"[PPTX Presentation: {len(slides)} slide(s)]")
+        out.append((False, f"[PPTX Presentation: {len(slides)} slide(s)]"))
         for s in slides:
-            out.append(f"=== {s} ===")
+            out.append((False, f"=== {s} ==="))
             root = ET.fromstring(zf.read(s))
             for p in root.iter():
                 if p.tag.rsplit("}", 1)[-1] == "p":
                     txt = "".join(t.text for t in p.iter() if t.tag.rsplit("}", 1)[-1] == "t" and t.text).strip()
                     if txt:
-                        out.append(f"  {txt}")
+                        out.append((has_substantive_text(txt), f"  {txt}"))
     return out
+
+
+def _extract_pptx_lines(raw: bytes) -> list[str]:
+    """Extract PPTX slide text runs in slide order using stdlib."""
+    return [ln for _, ln in _extract_pptx_tagged(raw)]
+
+
+def extract_readable_file_with_evidence(
+    raw: bytes,
+    path: str,
+    offset: int = 1,
+    limit: int = 250,
+) -> tuple[bool, str, bool]:
+    """Render text or Office XML and report whether the selected slice has substantive content pre-clipping."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
+        return False, json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."}), False
+    if ext == ".pdf" or raw.startswith(b"%PDF-"):
+        return False, json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."}), False
+
+    if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
+        if not raw.startswith(b"PK"):
+            return False, json.dumps({"ok": False, "error": f"File {path} is not a valid OpenXML ZIP container ({len(raw)} bytes)."}), False
+        try:
+            if ext == ".docx":
+                tagged = _extract_docx_tagged(raw)
+            elif ext in (".xlsx", ".xlsm"):
+                tagged = _extract_xlsx_tagged(raw)
+            else:
+                tagged = _extract_pptx_tagged(raw)
+        except Exception as exc:
+            return False, json.dumps({"ok": False, "error": f"Failed parsing {ext}: {type(exc).__name__}: {exc}"}), False
+    else:
+        if b"\x00" in raw[:8192] or raw.startswith((b"PK\x03\x04", b"\x89PNG\r\n", b"\xff\xd8\xff", b"\xd0\xcf\x11\xe0")):
+            return False, json.dumps({"ok": False, "error": f"Binary file ({len(raw)} bytes, ext={ext or 'none'}); inspect via `bash` python3."}), False
+        tagged = [(has_substantive_text(ln), ln) for ln in raw.decode("utf-8", "replace").splitlines()]
+
+    total = len(tagged)
+    start = max(1, offset)
+    sliced = tagged[start - 1 : start - 1 + max(1, limit)]
+    end = start + len(sliced) - 1 if sliced else start - 1
+    has_evidence = any(is_sub and has_substantive_text(ln) for is_sub, ln in sliced)
+    numbered = "\n".join(f"{start + i}: {ln}" for i, (_, ln) in enumerate(sliced))
+    return True, f"Showing lines {start}-{end} of {total}:\n{numbered}", has_evidence
 
 
 def extract_readable_file(raw: bytes, path: str, offset: int = 1, limit: int = 250) -> tuple[bool, str]:
     """Render UTF-8 text or Office XML (.docx/.xlsx/.xlsm/.pptx) cleanly for Worker and Read-Only PE."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
-        return False, json.dumps({"ok": False, "error": "Binary image: use `view_image` instead of `read_file`."})
-    if ext == ".pdf" or raw.startswith(b"%PDF-"):
-        return False, json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."})
-
-    if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
-        if not raw.startswith(b"PK"):
-            return False, json.dumps({"ok": False, "error": f"File {path} is not a valid OpenXML ZIP container ({len(raw)} bytes)."})
-        try:
-            if ext == ".docx":
-                lines = _extract_docx_lines(raw)
-            elif ext in (".xlsx", ".xlsm"):
-                lines = _extract_xlsx_lines(raw)
-            else:
-                lines = _extract_pptx_lines(raw)
-        except Exception as exc:
-            return False, json.dumps({"ok": False, "error": f"Failed parsing {ext}: {type(exc).__name__}: {exc}"})
-    else:
-        if b"\x00" in raw[:8192] or raw.startswith((b"PK\x03\x04", b"\x89PNG\r\n", b"\xff\xd8\xff", b"\xd0\xcf\x11\xe0")):
-            return False, json.dumps({"ok": False, "error": f"Binary file ({len(raw)} bytes, ext={ext or 'none'}); inspect via `bash` python3."})
-        lines = raw.decode("utf-8", "replace").splitlines()
-
-    total = len(lines)
-    start = max(1, offset)
-    sliced = lines[start - 1 : start - 1 + max(1, limit)]
-    end = start + len(sliced) - 1 if sliced else start - 1
-    numbered = "\n".join(f"{start + i}: {ln}" for i, ln in enumerate(sliced))
-    return True, f"Showing lines {start}-{end} of {total}:\n{numbered}"
+    ok_read, formatted, _ = extract_readable_file_with_evidence(raw, path, offset=offset, limit=limit)
+    return ok_read, formatted
 
 
 async def stage_eng_helpers(session: taskbridge.Session) -> bool:

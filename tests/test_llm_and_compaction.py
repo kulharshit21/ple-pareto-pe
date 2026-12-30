@@ -1472,6 +1472,214 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave37_preclip_file_and_office_evidence_controls(self) -> None:
+        import io as _io
+        import zipfile as _zf
+        import base64 as _b64
+        from PIL import Image as _Img
+
+        def _make_docx(*, paragraphs: list[str] | None = None, include_doc_xml: bool = True) -> bytes:
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w") as zf:
+                zf.writestr("[Content_Types].xml", "<Types/>")
+                if include_doc_xml:
+                    ps = "".join(
+                        f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" if p is not None else "<w:p/>"
+                        for p in (paragraphs if paragraphs is not None else [])
+                    )
+                    zf.writestr(
+                        "word/document.xml",
+                        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                        f"<w:body>{ps}</w:body></w:document>",
+                    )
+            return buf.getvalue()
+
+        def _make_xlsx(cells: list[tuple[str, str, str]]) -> bytes:
+            """cells: list of (ref, formula, value)."""
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w") as zf:
+                zf.writestr(
+                    "xl/workbook.xml",
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                )
+                zf.writestr(
+                    "xl/_rels/workbook.xml.rels",
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                )
+                c_xml = []
+                for ref, formula, val in cells:
+                    inner = (f"<f>{formula}</f>" if formula else "") + (f"<v>{val}</v>" if val != "" else "")
+                    c_xml.append(f'<c r="{ref}">{inner}</c>')
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    f'<sheetData><row r="1">{"".join(c_xml)}</row></sheetData></worksheet>',
+                )
+            return buf.getvalue()
+
+        def _make_pptx(texts: list[str]) -> bytes:
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w") as zf:
+                ps = "".join(f"<a:p><a:r><a:t>{t}</a:t></a:r></a:p>" for t in texts)
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    f"<p:cSld><p:spTree>{ps}</p:spTree></p:cSld></p:sld>",
+                )
+            return buf.getvalue()
+
+        async def _run() -> None:
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://mock/v1",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=False,
+                enable_vision=True,
+                enable_sandbox=False,
+                enable_pe_mode="1",
+                enable_cache=True,
+                enable_obs_mask=False,
+                max_pe_reviews=1,
+                max_l1_retries=0,
+                max_worker_turns=10,
+                pe_max_turns=2,
+                tool_result_chars=2000,
+                keep_recent_results=2,
+                max_images=2,
+                finish_margin_sec=10,
+                pe_cutoff_sec=10,
+            )
+
+            class _BytesSess(_FakeSession):
+                def __init__(self, payload: bytes, dir_entries: list[str] | None = None) -> None:
+                    super().__init__()
+                    self._p = payload
+                    self._dir_entries = dir_entries
+
+                async def read_file(self, path: str) -> bytes:
+                    if self._dir_entries is not None:
+                        raise IsADirectoryError(f"{path}: is a directory")
+                    return self._p
+
+                async def exec(self, command: str, timeout_sec: int = 120) -> dict:
+                    if self._dir_entries is not None:
+                        return {
+                            "exit_code": 0,
+                            "output": json.dumps({"ok": True, "dir": "/app/out", "count": len(self._dir_entries), "entries": self._dir_entries}),
+                            "truncated": False,
+                            "timed_out": False,
+                        }
+                    return await super().exec(command, timeout_sec=timeout_sec)
+
+            # Reject non-substantive cases via BOTH ordinary (pe_max_turns=2) and forced (pe_max_turns=1) PASS
+            bad_cases = [
+                ("bom_only_md", b"\xef\xbb\xbf", '{"path":"/app/bom.md"}', None),
+                ("bom_zw_ws_md", "\ufeff  \t\u200b\n".encode("utf-8"), '{"path":"/app/bom2.md"}', None),
+                ("empty_docx", _make_docx(paragraphs=[]), '{"path":"/app/empty.docx"}', None),
+                ("empty_xlsx", _make_xlsx([]), '{"path":"/app/empty.xlsx"}', None),
+                ("blank_pptx", _make_pptx([]), '{"path":"/app/blank.pptx"}', None),
+                ("invalid_docx", _make_docx(include_doc_xml=False), '{"path":"/app/bad.docx"}', None),
+                ("docx_limit1_meta", _make_docx(paragraphs=["Shear capacity = 45 kips"]), '{"path":"/app/ok.docx","limit":1}', None),
+                ("ws_4000_clipped", b" " * 4000, '{"path":"/app/ws4000.txt"}', None),
+                ("dir_200_clipped", b"", '{"path":"/app/out/"}', [f"deliverable_file_{i:03d}_" + ("x" * 24) + ".pdf (1024 B)" for i in range(200)]),
+                ("dir_no_slash_clipped", b"", '{"path":"/app/out"}', [f"deliverable_file_{i:03d}_" + ("x" * 24) + ".pdf (1024 B)" for i in range(200)]),
+                ("empty_slice", b"", '{"path":"/app/e.txt"}', None),
+                ("past_eof", b"real line\n", '{"path":"/app/r.txt","offset":5,"limit":5}', None),
+            ]
+            for label, payload, rargs, dentries in bad_cases:
+                # Direct run_tool dispatch sets _last_tool_evidence_ok=False pre-clipping
+                ag_d = harness.EngineeringAgent(_BytesSess(payload, dentries), cfg, client=object())  # type: ignore[arg-type]
+                out_d, _ = await ag_d.run_tool("read_file", rargs, readonly_mode=True, allowed_tools={"read_file"})
+                self.assertFalse(ag_d._last_tool_evidence_ok, msg=f"{label}: {out_d[:120]}")
+                for pe_turns in (2, 1):
+                    c2 = harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": pe_turns})
+                    ag = harness.EngineeringAgent(_BytesSess(payload, dentries), c2, client=object())  # type: ignore[arg-type]
+                    st = {"n": 0}
+
+                    async def _fc(messages, tools, *, role_label="pe", update_final=False, _ra=rargs):
+                        st["n"] += 1
+                        if st["n"] == 1:
+                            return harness.LLMReply(
+                                content="reading",
+                                finish_reason="tool_calls",
+                                tool_calls=[{"id": "rf1", "type": "function", "function": {"name": "read_file", "arguments": _ra}}],
+                            )
+                        return harness.LLMReply(content="PASS", finish_reason="stop")
+
+                    ag.complete = _fc  # type: ignore[method-assign]
+                    await ag._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+                    self.assertTrue(ag._last_pe_skipped, msg=f"{label} turns={pe_turns}")
+                    self.assertEqual(ag._last_pe_skip_reason, "no_evidence", msg=f"{label} turns={pe_turns}")
+
+            # Preserve genuine document text, numeric zero, equations, formulas, nonempty cells, and visual evidence
+            good_cases = [
+                ("docx_body", _make_docx(paragraphs=["Shear capacity = 45 kips"]), '{"path":"/app/ok.docx","offset":2,"limit":1}'),
+                ("xlsx_zero", _make_xlsx([("A1", "", "0")]), '{"path":"/app/z.xlsx","limit":10}'),
+                ("xlsx_formula", _make_xlsx([("B1", "SUM(A1:A3)", "")]), '{"path":"/app/f.xlsx","limit":10}'),
+                ("pptx_text", _make_pptx(["Net moment = 0 kN-m"]), '{"path":"/app/ok.pptx","limit":10}'),
+                ("txt_zero", b"0\n", '{"path":"/app/z.txt"}'),
+                ("txt_equation", "F = m * a = 9.81 N\n".encode("utf-8"), '{"path":"/app/eq.txt"}'),
+                ("md_bom_with_text", "\ufeffBeam deflection = 12 mm\n".encode("utf-8"), '{"path":"/app/ok.md"}'),
+            ]
+            for label, payload, rargs in good_cases:
+                for pe_turns in (2, 1):
+                    c2 = harness.HarnessConfig(**{**cfg.__dict__, "pe_max_turns": pe_turns})
+                    ag = harness.EngineeringAgent(_BytesSess(payload), c2, client=object())  # type: ignore[arg-type]
+                    st = {"n": 0}
+
+                    async def _gc(messages, tools, *, role_label="pe", update_final=False, _ra=rargs):
+                        st["n"] += 1
+                        if st["n"] == 1:
+                            return harness.LLMReply(
+                                content="reading",
+                                finish_reason="tool_calls",
+                                tool_calls=[{"id": "rf1", "type": "function", "function": {"name": "read_file", "arguments": _ra}}],
+                            )
+                        return harness.LLMReply(content="PASS - no failures detected", finish_reason="stop")
+
+                    ag.complete = _gc  # type: ignore[method-assign]
+                    ok_g, iss_g = await ag._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+                    self.assertFalse(ag._last_pe_skipped, msg=f"{label} turns={pe_turns}")
+                    self.assertTrue(ok_g, msg=f"{label} turns={pe_turns}: {iss_g}")
+                    self.assertEqual(iss_g, [], msg=label)
+
+            # Valid visual evidence via view_image counts as substantive inspection
+            pbuf = _io.BytesIO()
+            _Img.new("RGB", (32, 32), (0, 128, 255)).save(pbuf, format="PNG")
+            img_bytes = pbuf.getvalue()
+
+            class _ImgSess(_FakeSession):
+                async def exec(self, command: str, timeout_sec: int = 120) -> dict:
+                    return {"exit_code": 0, "output": str(len(img_bytes)), "truncated": False, "timed_out": False}
+
+                async def read_file(self, path: str) -> bytes:
+                    return img_bytes
+
+            ag_v = harness.EngineeringAgent(_ImgSess(), cfg, client=object())  # type: ignore[arg-type]
+            vs = {"n": 0}
+
+            async def _vc(messages, tools, *, role_label="pe", update_final=False):
+                vs["n"] += 1
+                if vs["n"] == 1:
+                    return harness.LLMReply(
+                        content="inspect image",
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "v1", "type": "function", "function": {"name": "view_image", "arguments": '{"path":"/app/plan.png"}'}}],
+                    )
+                return harness.LLMReply(content="PASS", finish_reason="stop")
+
+            ag_v.complete = _vc  # type: ignore[method-assign]
+            ok_v, iss_v = await ag_v._run_layer2_pe_review("Check", ["/app/plan.png"], "sum")
+            self.assertFalse(ag_v._last_pe_skipped)
+            self.assertTrue(ok_v, msg=iss_v)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

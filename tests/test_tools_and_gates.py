@@ -1345,6 +1345,98 @@ class TestToolsAndGates(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave37_verdict_uncertainty_snapshot_deadline_failure_and_si_units(self) -> None:
+        # 1) Contradictory verdict classification regression examples
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nINCONCLUSIVE")[0], "INCONCLUSIVE")
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nI did not verify the workbook")[0], "INCONCLUSIVE")
+        self.assertNotEqual(pe_gate.classify_pe_verdict("PASS\nNo problems resolved")[0], "PASS")
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nNo failures detected")[0], "PASS")
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nNothing unacceptable; no defects")[0], "PASS")
+        # Genuine defects still outrank uncertainty
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nMissing workbook\nI did not verify the PDF")[0], "FAIL")
+        # Clean negation still does not mask unresolved statements
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS\nNothing unacceptable was fixed.")[0], "FAIL")
+
+        # 2) Snapshot deadline respects remaining session time 0, 1, 2, 3, 4 seconds (never inflates to 5s)
+        async def _run() -> None:
+            for rem in (0, 1, 2, 3, 4):
+                seen_tmos: list[int | float] = []
+
+                class _RemSess:
+                    def time_left(self) -> float:
+                        return float(rem)
+
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        seen_tmos.append(timeout_sec)
+                        return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": []}), "truncated": False}
+
+                rs = _RemSess()
+                res_s = await pe_gate.collect_snapshot(rs, timeout_sec=rem)  # type: ignore[arg-type]
+                if rem == 0:
+                    self.assertEqual(seen_tmos, [])
+                    self.assertTrue(res_s.get("collection_failed"))
+                else:
+                    self.assertEqual(seen_tmos, [rem])
+
+                # Also verify run_layer1_audit respects remaining session time
+                seen_tmos.clear()
+                ok_r, iss_r, _ = await pe_gate.run_layer1_audit(rs, {}, None, timeout_sec=25, require_deliverables=False)  # type: ignore[arg-type]
+                if rem == 0:
+                    self.assertEqual(seen_tmos, [])
+                    self.assertFalse(ok_r)
+                    self.assertTrue(any(it.startswith("[L1_UNCHECKED]") for it in iss_r), msg=iss_r)
+                else:
+                    self.assertEqual(seen_tmos, [rem])
+
+            # 3) Snapshot collection failure (exec error, timeout, malformed JSON) emits [L1_UNCHECKED],
+            #    never certifies clean pass (require_deliverables=False), never emits wrong missing-file
+            #    complaint (require_deliverables=True), and preserves independent hard_constraint FAILs.
+            fl_hc = ledger.FactLedger()
+            fl_hc.handle({"action": "record", "id": "H-1", "parameter": "Clearance", "value": "1", "unit": "mm", "kind": "hard_constraint", "status": "FAIL"})
+            for mode, fake_resp in (
+                ("exec_fail", {"exit_code": 1, "output": "boom", "truncated": False, "timed_out": False}),
+                ("timeout", {"exit_code": 137, "output": "", "truncated": False, "timed_out": True}),
+                ("malformed", {"exit_code": 0, "output": "not valid json {{{", "truncated": False, "timed_out": False}),
+                ("bad_shape", {"exit_code": 0, "output": json.dumps({"diff_mode": False, "snap": ["bad"]}), "truncated": False, "timed_out": False}),
+            ):
+                class _FailSnapSess:
+                    async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                        return dict(fake_resp)
+
+                for req_d in (False, True):
+                    ok_f, iss_f, ch_f = await pe_gate.run_layer1_audit(
+                        _FailSnapSess(), {}, fl_hc, timeout_sec=10, require_deliverables=req_d, workdir="/app"  # type: ignore[arg-type]
+                    )
+                    self.assertFalse(ok_f, msg=f"{mode} req={req_d}")
+                    self.assertEqual(ch_f, [], msg=f"{mode} req={req_d}")
+                    self.assertTrue(any(it.startswith("[L1_UNCHECKED]") and "Snapshot collection failed" in it for it in iss_f), msg=f"{mode} req={req_d}: {iss_f}")
+                    self.assertFalse(any("No modified or newly created deliverable files" in it for it in iss_f), msg=f"{mode} req={req_d}: {iss_f}")
+                    self.assertTrue(any("H-1" in it and "hard_constraint FAIL" in it for it in iss_f), msg=f"{mode} req={req_d}: {iss_f}")
+
+        asyncio.run(_run())
+
+        # 4) Case-sensitive SI prefix unit conflicts & revision reconciliation
+        for param, u1, u2 in (("Power", "mW", "MW"), ("Span", "mm", "Mm"), ("Pressure", "Pa", "kPa"), ("Power", "kW", "")):
+            fl = ledger.FactLedger()
+            a = json.loads(fl.handle({"action": "record", "id": "U-1", "parameter": param, "value": "5", "unit": u1}))
+            b = json.loads(fl.handle({"action": "record", "id": "U-2", "parameter": param, "value": "5", "unit": u2}))
+            self.assertTrue(a["ok"] and b["ok"])
+            self.assertEqual(len(fl._facts["U-1"]["conflicts"]), 1, msg=f"{param} {u1!r} vs {u2!r}")
+            self.assertEqual(len(fl._facts["U-2"]["conflicts"]), 1, msg=f"{param} {u1!r} vs {u2!r}")
+            # Reconcile U-2 unit to match U-1 -> clears both conflicts and keeps prior unit in history
+            upd = json.loads(fl.handle({"action": "update", "id": "U-2", "unit": u1}))
+            self.assertTrue(upd["ok"])
+            self.assertEqual(fl._facts["U-1"]["conflicts"], [], msg=f"reconcile {param}")
+            self.assertEqual(fl._facts["U-2"]["conflicts"], [], msg=f"reconcile {param}")
+            self.assertEqual(upd["history"][0]["unit"], u2, msg=f"history {param}")
+
+        # Identical quantities & numeric zero do NOT falsely conflict
+        fl_ok = ledger.FactLedger()
+        fl_ok.handle({"action": "record", "id": "Z-1", "parameter": "Offset", "value": 0, "unit": "mm"})
+        fl_ok.handle({"action": "record", "id": "Z-2", "parameter": "Offset", "value": "0", "unit": " mm "})
+        self.assertEqual(fl_ok._facts["Z-1"]["conflicts"], [])
+        self.assertEqual(fl_ok._facts["Z-2"]["conflicts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

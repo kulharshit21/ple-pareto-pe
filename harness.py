@@ -52,7 +52,13 @@ from tools.pe_gate import (
     restore_zero_byte_deliverables,
     run_layer1_audit,
 )
-from tools.sandbox import SANDBOX_PROMPT_NOTE, extract_readable_file, stage_eng_helpers
+from tools.sandbox import (
+    SANDBOX_PROMPT_NOTE,
+    extract_readable_file,
+    extract_readable_file_with_evidence,
+    has_substantive_text,
+    stage_eng_helpers,
+)
 from tools.vision import (
     VIEW_IMAGE_SCHEMA,
     VIEW_PDF_SCHEMA,
@@ -1072,6 +1078,7 @@ class EngineeringAgent:
         self._last_pe_skip_reason = ""
         self._last_pe_inconclusive = False
         self._last_mcp_evidence_ok: bool | None = None
+        self._last_tool_evidence_ok: bool | None = None
 
     async def close(self) -> None:
         if self._owns_client:
@@ -1513,6 +1520,7 @@ class EngineeringAgent:
         allowed_tools: set[str] | None = None,
     ) -> tuple[str, PendingImage | None]:
         """Dispatch tool call cleanly and safely clip large outputs."""
+        self._last_tool_evidence_ok = False
         try:
             args = json.loads(raw_args) if raw_args else {}
             if not isinstance(args, dict):
@@ -1559,6 +1567,7 @@ class EngineeringAgent:
                     return json.dumps({"ok": False, "error": f"masked observation not found or evicted: {path}"}), None
                 obs_lines = stored.splitlines()
                 sliced_obs = obs_lines[offset - 1 : offset - 1 + limit]
+                self._last_tool_evidence_ok = any(has_substantive_text(ln) for ln in sliced_obs)
                 end_obs = offset + len(sliced_obs) - 1 if sliced_obs else offset - 1
                 numbered_obs = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sliced_obs))
                 return clip(
@@ -1571,17 +1580,21 @@ class EngineeringAgent:
             if ext == ".pdf":
                 return json.dumps({"ok": False, "error": "Binary PDF: use `view_pdf` or task-side python/pdftotext."}), None
             if path in (".", "./", "..") or path.endswith("/"):
+                self._last_tool_evidence_ok = False
                 return await self._list_dir_readonly(path), None
             try:
                 raw = await self.session.read_file(path)
-                ok_read, formatted = extract_readable_file(raw, path, offset=offset, limit=limit)
+                ok_read, formatted, has_ev = extract_readable_file_with_evidence(raw, path, offset=offset, limit=limit)
+                self._last_tool_evidence_ok = bool(ok_read and has_ev)
                 if not ok_read:
                     return formatted, None
                 return clip(formatted, self.tool_char_limit), None
             except Exception as exc:
                 msg_low = str(exc).lower()
                 if isinstance(exc, IsADirectoryError) or ("is a directory" in msg_low and not isinstance(exc, FileNotFoundError)):
+                    self._last_tool_evidence_ok = False
                     return await self._list_dir_readonly(path), None
+                self._last_tool_evidence_ok = False
                 return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), None
 
         if name == "write_file":
@@ -1646,19 +1659,47 @@ class EngineeringAgent:
                         f"\n[HARNESS NOTE] Inspected '{vpath}' {cnt} times. Record extracted dimensions in "
                         "`manage_facts` now and move to calculations/deliverable creation rather than re-cropping."
                     )
+            self._last_tool_evidence_ok = img is not None
             return out_txt, img
 
         if name == "view_pdf":
             if self.vision_runtime_disabled or not self.cfg.enable_vision:
                 return json.dumps({"ok": False, "error": "vision disabled or unsupported by current model"}), None
-            return await inspect_pdf_tool(self.session, args, timeout_sec=min(60, self.exec_timeout(60)))
+            pdf_txt, pdf_img = await inspect_pdf_tool(self.session, args, timeout_sec=min(60, self.exec_timeout(60)))
+            if pdf_img is not None:
+                self._last_tool_evidence_ok = True
+            else:
+                try:
+                    pdf_obj = json.loads(pdf_txt)
+                    self._last_tool_evidence_ok = bool(
+                        isinstance(pdf_obj, dict)
+                        and pdf_obj.get("ok") is True
+                        and (has_substantive_text(str(pdf_obj.get("text_excerpt") or "")) or bool(pdf_obj.get("matches")))
+                    )
+                except Exception:
+                    self._last_tool_evidence_ok = False
+            return pdf_txt, pdf_img
 
         if name == "manage_facts":
             if self.ledger is None:
                 return json.dumps({"ok": False, "error": "facts ledger disabled"}), None
             if readonly_mode and str(args.get("action") or "").lower() != "list":
                 return json.dumps({"ok": False, "error": "read-only PE mode allows manage_facts(action='list') only"}), None
-            return self.ledger.handle(args), None
+            ledger_out = self.ledger.handle(args)
+            try:
+                lobj = json.loads(ledger_out)
+                facts = (lobj.get("facts") or []) if isinstance(lobj, dict) and lobj.get("ok") is True else []
+                self._last_tool_evidence_ok = any(
+                    isinstance(f, dict)
+                    and (
+                        bool(str(f.get("source_file") or "").strip())
+                        or str(f.get("evidence_kind") or "asserted") in ("file_observed", "tool_calculated", "verified")
+                    )
+                    for f in facts
+                )
+            except Exception:
+                self._last_tool_evidence_ok = False
+            return ledger_out, None
 
         if name == "mcp_find":
             raw_q = args.get("query")
@@ -1680,6 +1721,7 @@ class EngineeringAgent:
     async def _extract_mcp_output(self, raw_json: str) -> tuple[str, PendingImage | None]:
         """Inspect original structured MCP JSON BEFORE clipping; reject errors/images on error conservatively."""
         self._last_mcp_evidence_ok = False
+        self._last_tool_evidence_ok = False
         try:
             data = json.loads(raw_json)
         except Exception:
@@ -1727,20 +1769,22 @@ class EngineeringAgent:
                             pass
                     new_content.append({"type": "text", "text": "[MCP image payload extracted]"})
                 else:
-                    if isinstance(part, dict) and part.get("type") == "text" and str(part.get("text") or "").strip():
+                    if isinstance(part, dict) and part.get("type") == "text" and has_substantive_text(str(part.get("text") or "")):
                         has_text = True
                     new_content.append(part)
             data["content"] = new_content
             self._last_mcp_evidence_ok = bool(has_text or has_img)
+            self._last_tool_evidence_ok = self._last_mcp_evidence_ok
             return clip(json.dumps(data), self.cfg.tool_result_chars), pending
 
-        if isinstance(content, str) and content.strip():
+        if isinstance(content, str) and has_substantive_text(content):
             self._last_mcp_evidence_ok = True
         elif data.get("structuredContent"):
             self._last_mcp_evidence_ok = True
         else:
             # Conservative: malformed or missing content wrapper does not count as evidence.
             self._last_mcp_evidence_ok = False
+        self._last_tool_evidence_ok = self._last_mcp_evidence_ok
         return clip(raw_json, self.cfg.tool_result_chars), None
 
     async def _list_dir_readonly(self, path: str) -> str:
@@ -1854,14 +1898,14 @@ class EngineeringAgent:
                 flags=re.DOTALL,
             )
             if not m_hdr:
-                return bool(text_block.strip())
+                return has_substantive_text(text_block)
             s_ln, e_ln, tot = int(m_hdr.group(1)), int(m_hdr.group(2)), int(m_hdr.group(3))
             if tot <= 0 or e_ln < s_ln or s_ln > tot:
                 return False
             body = m_hdr.group(4)
             for raw_ln in body.splitlines():
-                stripped_ln = re.sub(r"^\d+:\s?", "", raw_ln).strip()
-                if stripped_ln:
+                stripped_ln = re.sub(r"^\d+:\s?", "", raw_ln)
+                if has_substantive_text(stripped_ln):
                     return True
             return False
 
@@ -1923,7 +1967,8 @@ class EngineeringAgent:
                     if fn_name == "read_file" and "dir" in obj and isinstance(obj.get("entries"), list):
                         return False
             except Exception:
-                pass
+                if fn_name == "read_file" and re.match(r'^\{\s*"ok"\s*:\s*true\s*,\s*"dir"\s*:', stripped):
+                    return False
             if fn_name == "read_file":
                 return _has_real_line_content(stripped)
             return True
@@ -2000,16 +2045,22 @@ class EngineeringAgent:
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name", ""))
                 self._last_mcp_evidence_ok = None
+                self._last_tool_evidence_ok = None
                 out_txt, img = await self.run_tool(
                     fn_name,
                     fn.get("arguments", ""),
                     readonly_mode=True,
                     allowed_tools=allowed_pe_names,
                 )
+                ev_ok = (
+                    bool(self._last_tool_evidence_ok)
+                    if self._last_tool_evidence_ok is not None
+                    else _is_meaningful_pe_evidence(fn_name, out_txt, img, mcp_ok=self._last_mcp_evidence_ok)
+                )
                 if (
                     fn_name in allowed_pe_names
                     and (fn_name in ("read_file", "view_pdf", "view_image", "manage_facts") or fn_name.startswith("mcp_"))
-                    and _is_meaningful_pe_evidence(fn_name, out_txt, img, mcp_ok=self._last_mcp_evidence_ok)
+                    and ev_ok
                 ):
                     pe_read_calls += 1
                 pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})

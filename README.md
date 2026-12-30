@@ -100,14 +100,14 @@ Every binary comparison in this sweep has `p >= 0.375`. Note that `no_ledger` di
 
 ## Verification
 
-Run the 28 offline unit, protocol, and Wave 32-36 regression tests (no Docker or API keys needed):
+Run the 30 offline unit, protocol, and Wave 32-37 regression tests (no Docker or API keys needed):
 
 ```bash
 python -m pip install -r requirements.txt
 python -B -m unittest discover -s tests -v
 ```
 
-Validate structure and exported artifacts with the official [`ple`](https://github.com/google-research/ple) kit (full Docker `kit check --cancel-test` on this exact Wave 35 commit should be run in a Docker-enabled Linux environment):
+Validate structure and exported artifacts with the official [`ple`](https://github.com/google-research/ple) kit (full Docker `kit check --cancel-test` on this exact Wave 37 candidate should be run in a Docker-enabled Linux environment):
 
 ```bash
 uv run python -m kit validate ../ple-pareto-pe

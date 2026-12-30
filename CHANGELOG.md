@@ -1,8 +1,15 @@
 # Changelog
 
-Verified harness changes from the initial prototype through Wave 36 (local release candidate, not pushed). Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
+Verified harness changes from the initial prototype through Wave 37 (local release candidate, not pushed). Only entries backed by offline tests, CI, or raw Harbor summaries are listed.
 
-## Wave 36 (Final $0 release hardening, local branch `wave36-release`)
+## Wave 37 (Final minimal post-audit corrections, local branch `wave37-final`)
+- Replaced post-clip evidence guessing with a per-call pre-clipping `_last_tool_evidence_ok` flag in `harness.py` backed by substantive-line tagging in `tools/sandbox.py` (`extract_readable_file_with_evidence()` + `unicodedata.category != "Cf"` check). Rejects UTF-8 BOM-only/zero-width Markdown, empty DOCX/XLSX/PPTX headings, invalid DOCX missing `word/document.xml`, metadata-only `limit=1` DOCX slices, 4,000-char whitespace clipped at 2,000 chars, large clipped directory listings, and empty/past-EOF slices while preserving real text, numeric `0`, formulas, equations, and valid visual evidence.
+- Added explicit uncertainty/non-verification detection (`_UNCERTAIN_RE`) plus `problems?`, `failures?`, and end-of-clause `nothing unacceptable/missing/wrong/...` handling in `classify_pe_verdict()` (`tools/pe_gate.py`). `PASS\nINCONCLUSIVE` and `PASS\nI did not verify the workbook` now return `INCONCLUSIVE`; `PASS\nNo problems resolved` returns `FAIL`; `PASS\nNo failures detected` and `PASS\nNothing unacceptable; no defects` return `PASS`.
+- Removed `max(5, timeout_sec)` inflation in `collect_snapshot()`, returning explicit `collection_failed` without calling `session.exec` when remaining budget is `< 1.0s` (`tools/pe_gate.py`).
+- Represented failed, timed-out, malformed, and bad-shape snapshot collection explicitly via `collection_failed` so `run_layer1_audit()` emits `[L1_UNCHECKED]` instead of a clean pass (`require_deliverables=False`) or misleading missing-file complaint (`require_deliverables=True`), while preserving independent `hard_constraint FAIL` defects.
+- Preserved case-sensitive SI-prefix unit distinctions (e.g., `mW` vs `MW`, `mm` vs `Mm`, `Pa` vs `kPa`, and missing vs present units) in `FactLedger._recompute_conflicts()` (`tools/ledger.py`, `30/30` tests passing).
+
+## Wave 36 (`b41861b`, frozen local branch `wave36-release`)
 - Rejected empty files, whitespace-only files, zero-content formatted headers, and offsets beyond EOF from counting as PE evidence across both normal and forced `PASS` verdicts (`harness.py`, exercised via real `read_file` + `extract_readable_file`).
 - Evaluated MCP `isError`, `ok: false`, image omission on error, and content availability from the original unclipped structured JSON inside `_extract_mcp_output()`, rejecting malformed and 50,000-character error payloads conservatively.
 - Consolidated `classify_pe_verdict()` with shared plural-safe `_ADVERSE_TERM_RE` across first and subsequent lines (catching `ERRORS`/`ISSUES`/`DEFECTS`, embedded `"corrupt workbook"`, `"unresolved safety defects"`, `"No errors were corrected."`, while preserving clean negations and `INCONCLUSIVE`).

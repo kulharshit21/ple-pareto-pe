@@ -664,20 +664,30 @@ PE_SYSTEM_PROMPT = (
 
 
 _NEGATED_CLEAN_RE = re.compile(
-    r"\b(?:no|zero|without|0)\s+"
+    r"\b(?:(?:no|zero|without|0)\s+"
     r"(?:(?:open|remaining|critical|blocking|major|minor|unresolved|concrete|actionable|material|known|further)\s+)*"
-    r"(?:issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|gaps?|violations?|mismatches?|"
+    r"(?:issues?|defects?|discrepanc(?:y|ies)|errors?|failures?|problems?|gaps?|violations?|mismatches?|"
+    r"unverified(?:\s+(?:items?|files?|numbers?|values?|claims?|statements?))?|"
     r"missing(?:\s+(?:items?|files?|deliverables?|statements?|sections?|data|records?|requirements?|values?))?)"
     r"(?:\s+(?:found|detected|observed|identified|noted|remain(?:ing)?|present))?"
+    r"|nothing\s+(?:unacceptable|missing|wrong|broken|incomplete|invalid|unresolved|non[- ]?compliant))"
     r"(?=\s*(?:$|[,;.)\]\u2013\u2014-]))",
     flags=re.IGNORECASE,
 )
 
 _ADVERSE_TERM_RE = re.compile(
-    r"\b(?:fail(?:s|ed|ure|ures|ing)?|issues?|defects?|discrepanc(?:y|ies)|errors?|"
-    r"missing|not\s+pass(?:ed|ing)?|incomplete|unresolved|unfixed|unaddressed|unverified|"
+    r"\b(?:fail(?:s|ed|ure|ures|ing)?|issues?|defects?|discrepanc(?:y|ies)|errors?|problems?|"
+    r"missing|not\s+pass(?:ed|ing)?|incomplete|unresolved|unfixed|unaddressed|"
     r"corrupt(?:ed)?|broken|wrong|mismatch(?:es|ed)?|violat(?:e|es|ed|ion|ions)|"
-    r"invalid|unacceptable|non[- ]?compliant|cannot\s+verify|unable\s+to\s+verify|except|however)\b",
+    r"invalid|unacceptable|non[- ]?compliant|except|however)\b",
+    flags=re.IGNORECASE,
+)
+
+_UNCERTAIN_RE = re.compile(
+    r"\b(?:inconclusive|ambiguous|unverified|"
+    r"(?:cannot|unable\s+to)\s+(?:verify|check|inspect|review|confirm|validate)|"
+    r"(?:did|could|have|has|was|were)\s+not\s+(?:yet\s+)?(?:verify|verified|check|checked|inspect|inspected|review|reviewed|confirm|confirmed|validate|validated|test|tested|read)|"
+    r"(?:didn't|couldn't|haven't|hasn't|wasn't|weren't)\s+(?:yet\s+)?(?:verify|check|inspect|review|confirm|validate|test|read))\b",
     flags=re.IGNORECASE,
 )
 
@@ -696,20 +706,27 @@ def classify_pe_verdict(text: str) -> tuple[str, list[str]]:
     if _INCONCLUSIVE_RE.match(first_line):
         return "INCONCLUSIVE", [first_line[:600]]
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
+        bad_lines: list[str] = []
+        uncertain_lines: list[str] = []
         first_line_check = _NEGATED_CLEAN_RE.sub("", first_line)
         if _ADVERSE_TERM_RE.search(first_line_check) or re.search(r"\bbut\b", first_line_check, flags=re.IGNORECASE):
-            return "FAIL", [first_line]
-        bad_rest_lines: list[str] = []
+            bad_lines.append(first_line)
+        elif _UNCERTAIN_RE.search(first_line_check):
+            uncertain_lines.append(first_line)
         for rln in clean.splitlines()[1:]:
             rln_s = rln.strip()
             if not rln_s:
                 continue
             rln_clean = _NEGATED_CLEAN_RE.sub("", rln_s)
             if _ADVERSE_TERM_RE.search(rln_clean):
-                bad_rest_lines.append(rln_s)
-        if not bad_rest_lines:
-            return "PASS", []
-        return "FAIL", bad_rest_lines[:15]
+                bad_lines.append(rln_s)
+            elif _UNCERTAIN_RE.search(rln_clean):
+                uncertain_lines.append(rln_s)
+        if bad_lines:
+            return "FAIL", bad_lines[:15]
+        if uncertain_lines:
+            return "INCONCLUSIVE", uncertain_lines[:15]
+        return "PASS", []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     issues = [
         ln for ln in lines
@@ -737,24 +754,50 @@ def filter_readonly_mcp_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str,
     return ro
 
 
-async def collect_snapshot(session: taskbridge.Session, timeout_sec: int = 25) -> dict[str, Any]:
+async def collect_snapshot(session: taskbridge.Session, timeout_sec: int | float = 25) -> dict[str, Any]:
     """Capture workspace path -> {size, mtime_ns} snapshot in task container."""
+    if float(timeout_sec) < 1.0:
+        return {
+            "diff_mode": False,
+            "snap": {},
+            "collection_failed": True,
+            "collection_error": "time_budget",
+            "timed_out": True,
+            "transport_truncated": False,
+            "walk_truncated": False,
+        }
     cmd = "python3 - <<'__PLE_SNAP_EOF__'\n" + _SNAPSHOT_ONLY_SCRIPT + "\n__PLE_SNAP_EOF__\n"
-    res = await session.exec(cmd, timeout_sec=max(5, timeout_sec))
+    res = await session.exec(cmd, timeout_sec=max(1, int(timeout_sec)))
     transport_truncated = bool(isinstance(res, dict) and res.get("truncated"))
     if not exec_succeeded(res):
-        if transport_truncated:
-            return {"diff_mode": False, "snap": {}, "transport_truncated": True, "walk_truncated": False}
-        return {}
+        timed_out = bool(isinstance(res, dict) and res.get("timed_out"))
+        exit_code = res.get("exit_code") if isinstance(res, dict) else "unknown"
+        return {
+            "diff_mode": False,
+            "snap": {},
+            "collection_failed": True,
+            "collection_error": "timeout" if timed_out else f"exec_failed(exit_code={exit_code})",
+            "timed_out": timed_out,
+            "transport_truncated": transport_truncated,
+            "walk_truncated": False,
+        }
     try:
         parsed = parse_last_json(exec_output(res), dict)
+        if not parsed.get("diff_mode") and "snap" in parsed and not isinstance(parsed.get("snap"), dict):
+            raise ValueError("snapshot field is not a dict")
         if transport_truncated:
             parsed["transport_truncated"] = True
         return parsed
-    except Exception:
-        if transport_truncated:
-            return {"diff_mode": False, "snap": {}, "transport_truncated": True, "walk_truncated": False}
-        return {}
+    except Exception as exc:
+        return {
+            "diff_mode": False,
+            "snap": {},
+            "collection_failed": True,
+            "collection_error": f"malformed_snapshot({type(exc).__name__})",
+            "timed_out": False,
+            "transport_truncated": transport_truncated,
+            "walk_truncated": False,
+        }
 
 
 async def backup_deliverables(session: taskbridge.Session, paths: list[str], timeout_sec: int = 20) -> list[str]:
@@ -859,19 +902,31 @@ async def run_layer1_audit(
     truncated_count = 0
     walk_truncated = False
     transport_truncated = False
+    collection_failed = False
+    collection_error = ""
+    budget_exhausted_before_snap = False
 
     snap_rem = overall_l1_deadline - time.monotonic()
     if snap_rem < 1.0:
         issues.append(
             "[L1_UNCHECKED] Overall Layer 1 time budget exhausted before snapshot collection (status: unchecked)."
         )
-        transport_truncated = True
+        collection_failed = True
+        collection_error = "time_budget"
+        budget_exhausted_before_snap = True
     else:
         raw_snap = await collect_snapshot(session, timeout_sec=max(1, min(20, int(snap_rem))))
-        if isinstance(raw_snap, dict):
+        if not isinstance(raw_snap, dict):
+            collection_failed = True
+            collection_error = "invalid_snapshot_response"
+        else:
             walk_truncated = bool(raw_snap.get("walk_truncated"))
             transport_truncated = bool(raw_snap.get("transport_truncated"))
-        if isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
+            collection_failed = bool(raw_snap.get("collection_failed"))
+            collection_error = str(raw_snap.get("collection_error") or "")
+        if collection_failed:
+            changed = []
+        elif isinstance(raw_snap, dict) and raw_snap.get("diff_mode"):
             changed = list(raw_snap.get("changed") or [])
             truncated_count = int(raw_snap.get("truncated_count") or 0)
         else:
@@ -891,6 +946,12 @@ async def run_layer1_audit(
                 or ps.lower().endswith(deliverable_exts)
             )
         changed = sorted(changed, key=lambda p: (0 if _is_deliv(p) else 1, str(p)))
+    if collection_failed and not budget_exhausted_before_snap:
+        detail = collection_error or "snapshot_failed"
+        issues.append(
+            f"[L1_UNCHECKED] Snapshot collection failed ({detail}; status: unchecked); "
+            "verify deliverables directly via bash before finishing."
+        )
     if transport_truncated:
         issues.append(
             "[L1_UNCHECKED] Snapshot exec output was truncated by transport limit (status: unchecked); "
@@ -906,7 +967,7 @@ async def run_layer1_audit(
             f"[L1_UNCHECKED] Snapshot diff capped by count/byte limit ({truncated_count} omitted; status: unchecked)."
         )
     if require_deliverables:
-        if not changed and not (transport_truncated or walk_truncated):
+        if not changed and not (transport_truncated or walk_truncated or collection_failed):
             wd_hint = (workdir.rstrip("/") + "/output/") if workdir else "output/"
             issues.append(
                 "No modified or newly created deliverable files were detected inside task workdir. "
