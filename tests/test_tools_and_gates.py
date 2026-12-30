@@ -1147,6 +1147,88 @@ class TestToolsAndGates(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave35_research_ledger_evidence_and_l1_overall_budget(self) -> None:
+        # 1) FactLedger numeric zero, evidence_kind, tolerance, conflict retention
+        fl = ledger.FactLedger()
+        r0 = json.loads(fl.handle({
+            "action": "record",
+            "parameter": "Net Offset",
+            "value": 0,
+            "unit": "mm",
+            "kind": "hard_constraint",
+            "status": "PASS",
+            "evidence_kind": "asserted",
+            "tolerance": "+/- 2 mm",
+        }))
+        self.assertTrue(r0["ok"])
+        self.assertEqual(r0["fact"]["value"], "0")
+        self.assertEqual(r0["fact"]["evidence_kind"], "asserted")
+        self.assertEqual(r0["fact"]["tolerance"], "+/- 2 mm")
+        # Conflicting revision with different value retains conflict on BOTH records
+        r1 = json.loads(fl.handle({
+            "action": "record",
+            "parameter": "Net Offset",
+            "value": "4.5",
+            "unit": "mm",
+            "source_file": "lab_rev2.xlsx",
+            "evidence_kind": "file_observed",
+            "unresolved_discrepancy": "conflicts with narrative rev1",
+        }))
+        self.assertTrue(r1["ok"])
+        self.assertEqual(len(r1["fact"]["conflicts"]), 1)
+        rendered = fl.render_compact()
+        self.assertIn("ev=asserted", rendered)
+        self.assertIn("ev=file_observed", rendered)
+        self.assertIn("CONFLICT(1)", rendered)
+        self.assertIn("DISCREPANCY=conflicts with narrative rev1", rendered)
+
+        # 2) 3-state classify_pe_verdict (PASS / FAIL / INCONCLUSIVE)
+        self.assertEqual(pe_gate.classify_pe_verdict("PASS - zero errors")[0], "PASS")
+        self.assertEqual(pe_gate.classify_pe_verdict("FAIL:\n1. Bad unit")[0], "FAIL")
+        self.assertEqual(pe_gate.classify_pe_verdict("INCONCLUSIVE: PDF unreadable")[0], "INCONCLUSIVE")
+        self.assertEqual(pe_gate.classify_pe_verdict("Looks mostly okay, double check sheet 2.")[0], "INCONCLUSIVE")
+        self.assertEqual(pe_gate.classify_pe_verdict("")[0], "INCONCLUSIVE")
+        self.assertFalse(pe_gate.parse_pe_verdict("INCONCLUSIVE: PDF unreadable")[0])
+
+        # 3) Truncated empty snapshot does NOT emit bogus 'Modified files (0)' defect
+        async def _run() -> None:
+            class _EmptyTruncSess:
+                async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                    return {"exit_code": 0, "output": "", "truncated": True}
+
+            ok_e, issues_e, _ = await pe_gate.run_layer1_audit(_EmptyTruncSess(), {}, None, workdir="/app")  # type: ignore[arg-type]
+            self.assertFalse(ok_e)
+            self.assertTrue(all(it.startswith("[L1_UNCHECKED]") for it in issues_e), msg=issues_e)
+
+            # 4) Single overall L1 budget stops later batch when deadline exhausted
+            import time as _t
+            files = [f"/app/output/f_{i:03d}.txt" for i in range(160)]
+
+            class _SlowBatchSess:
+                def __init__(self) -> None:
+                    self.batches = 0
+
+                async def exec(self, cmd: str, timeout_sec: int = 30) -> dict:
+                    if "err_tokens" not in cmd:
+                        return {"exit_code": 0, "output": json.dumps({"diff_mode": True, "changed": files})}
+                    self.batches += 1
+                    return {"exit_code": 0, "output": json.dumps({"ok": True, "issues": [], "skipped": [], "skipped_scripts": []})}
+
+            orig_mono = _t.monotonic
+            ticks = iter([100.0, 100.0, 124.0, 124.0, 126.0, 126.0])
+            # Fake monotonic advancing past deadline after batch 1
+            pe_gate.time.monotonic = lambda: next(ticks, 200.0)  # type: ignore[assignment]
+            try:
+                sb = _SlowBatchSess()
+                ok_sb, issues_sb, _ = await pe_gate.run_layer1_audit(sb, {}, None, timeout_sec=25, workdir="/app")  # type: ignore[arg-type]
+            finally:
+                pe_gate.time.monotonic = orig_mono  # type: ignore[assignment]
+            self.assertEqual(sb.batches, 1)
+            self.assertFalse(ok_sb)
+            self.assertTrue(any("Overall Layer 1 time budget exhausted" in it for it in issues_sb), msg=issues_sb)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

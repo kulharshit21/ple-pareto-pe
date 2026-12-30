@@ -8,6 +8,7 @@ from typing import Any
 
 VALID_KINDS = ("input", "hard_constraint", "objective")
 VALID_STATUSES = ("PASS", "FAIL", "UNVERIFIED")
+VALID_EVIDENCE_KINDS = ("asserted", "file_observed", "tool_calculated", "verified", "unknown")
 
 MANAGE_FACTS_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -46,6 +47,13 @@ MANAGE_FACTS_SCHEMA: dict[str, Any] = {
                 "source_file": {"type": "string", "description": "Source filename or model entity."},
                 "location": {"type": "string", "description": "Page, sheet, grid line, or section."},
                 "code_clause": {"type": "string", "description": "Governing standard or code clause."},
+                "evidence_kind": {
+                    "type": "string",
+                    "enum": list(VALID_EVIDENCE_KINDS),
+                    "description": "Provenance: asserted, file_observed, tool_calculated, verified, or unknown.",
+                },
+                "tolerance": {"type": "string", "description": "Allowed tolerance or bound if applicable."},
+                "unresolved_discrepancy": {"type": "string", "description": "Open conflict or gap if any."},
                 "notes": {"type": "string", "description": "Rationale or check details."},
             },
             "required": ["action"],
@@ -90,7 +98,8 @@ class FactLedger:
 
         if action == "record":
             param = str(args.get("parameter") or "").strip()
-            val = str(args.get("value") or "").strip()
+            raw_val = args.get("value")
+            val = "" if raw_val is None else str(raw_val).strip()
             if not param:
                 return json.dumps({"ok": False, "error": "parameter is required for action='record'"})
             fid = str(args.get("id") or "").strip()
@@ -106,6 +115,28 @@ class FactLedger:
             status = str(args.get("status") or "UNVERIFIED").strip().upper()
             if status not in VALID_STATUSES:
                 return json.dumps({"ok": False, "error": f"invalid status={status!r}; expected {VALID_STATUSES}"})
+            ev_kind = str(args.get("evidence_kind") or "asserted").strip().lower()
+            if ev_kind not in VALID_EVIDENCE_KINDS:
+                return json.dumps({"ok": False, "error": f"invalid evidence_kind={ev_kind!r}; expected {VALID_EVIDENCE_KINDS}"})
+            # Retain prior value as a conflict when the same parameter is re-recorded with a different value.
+            conflicts: list[dict[str, str]] = []
+            for existing_id in self._order:
+                ef = self._facts[existing_id]
+                if existing_id != fid and ef["parameter"].strip().lower() == param.lower() and ef["value"] != val:
+                    conflicts.append({
+                        "prior_id": existing_id,
+                        "prior_value": ef["value"],
+                        "prior_unit": ef["unit"],
+                        "prior_source": ef["source_file"],
+                    })
+                    ef_confs = list(ef.get("conflicts") or [])
+                    ef_confs.append({
+                        "other_id": fid,
+                        "other_value": val,
+                        "other_unit": str(args.get("unit") or ""),
+                        "other_source": str(args.get("source_file") or ""),
+                    })
+                    ef["conflicts"] = ef_confs
 
             rec = {
                 "id": fid,
@@ -114,10 +145,14 @@ class FactLedger:
                 "unit": str(args.get("unit") or ""),
                 "kind": kind,
                 "status": status,
+                "evidence_kind": ev_kind,
                 "source_file": str(args.get("source_file") or ""),
                 "location": str(args.get("location") or ""),
                 "code_clause": str(args.get("code_clause") or ""),
+                "tolerance": "" if args.get("tolerance") is None else str(args.get("tolerance")),
+                "unresolved_discrepancy": "" if args.get("unresolved_discrepancy") is None else str(args.get("unresolved_discrepancy")),
                 "notes": str(args.get("notes") or ""),
+                "conflicts": conflicts,
             }
             if fid not in self._facts:
                 self._order.append(fid)
@@ -139,7 +174,12 @@ class FactLedger:
                 if status not in VALID_STATUSES:
                     return json.dumps({"ok": False, "error": f"invalid status={status!r}"})
                 rec["status"] = status
-            for field in ("parameter", "value", "unit", "source_file", "location", "code_clause", "notes"):
+            if "evidence_kind" in args and args["evidence_kind"] is not None:
+                ev_kind = str(args["evidence_kind"]).strip().lower()
+                if ev_kind not in VALID_EVIDENCE_KINDS:
+                    return json.dumps({"ok": False, "error": f"invalid evidence_kind={ev_kind!r}"})
+                rec["evidence_kind"] = ev_kind
+            for field in ("parameter", "value", "unit", "source_file", "location", "code_clause", "tolerance", "unresolved_discrepancy", "notes"):
                 if field in args and args[field] is not None:
                     rec[field] = str(args[field])
             self._facts[fid] = rec
@@ -170,7 +210,10 @@ class FactLedger:
             unit = f" {f['unit']}" if f["unit"] else ""
             src = f" src={f['source_file']}:{f['location']}" if f["source_file"] else ""
             clause = f" [{f['code_clause']}]" if f["code_clause"] else ""
-            line = f"- {fid} ({f['kind']}|{f['status']}): {f['parameter']} = {f['value']}{unit}{src}{clause}"
+            evk = f.get("evidence_kind") or "asserted"
+            conf = f" CONFLICT({len(f.get('conflicts') or [])})" if f.get("conflicts") else ""
+            disc = f" DISCREPANCY={f['unresolved_discrepancy']}" if f.get("unresolved_discrepancy") else ""
+            line = f"- {fid} ({f['kind']}|{f['status']}|ev={evk}): {f['parameter']} = {f['value']}{unit}{src}{clause}{conf}{disc}"
             if used + len(line) + 1 > max_chars:
                 lines.append("... (ledger truncated)")
                 break

@@ -1249,6 +1249,79 @@ class TestLLMAndCompaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave35_research_evidence_grounded_pe_and_inconclusive(self) -> None:
+        async def _run() -> None:
+            cfg = harness.HarnessConfig(
+                model="google-cloud/gemini-4-neon",
+                base_url="http://mock/v1",
+                api_key="k",
+                enable_manifest=False,
+                enable_ledger=True,
+                enable_vision=False,
+                enable_sandbox=False,
+                enable_pe_mode="1",
+                enable_cache=True,
+                enable_obs_mask=False,
+                max_pe_reviews=1,
+                max_l1_retries=0,
+                max_worker_turns=10,
+                pe_max_turns=2,
+                tool_result_chars=1000,
+                keep_recent_results=2,
+                max_images=2,
+                finish_margin_sec=10,
+                pe_cutoff_sec=10,
+            )
+            # Every weak/non-evidence tool output must fail to count as meaningful inspection
+            weak_outputs = [
+                ("manage_facts", json.dumps({"ok": True, "count": 0, "facts": []})),
+                ("manage_facts", json.dumps({"ok": True, "count": 1, "facts": [{"id": "F-001", "parameter": "X", "value": "1", "evidence_kind": "asserted", "source_file": ""}]})),
+                ("read_file", json.dumps({"ok": True, "dir": "/app/output", "count": 1, "entries": ["a.pdf (100 B)"]})),
+                ("read_file", ""),
+                ("read_file", json.dumps({"ok": False, "error": "FileNotFoundError"})),
+                ("mcp_app__get_state", json.dumps({"isError": True, "content": [{"type": "text", "text": "err"}]})),
+            ]
+            for fn_name, fake_out in weak_outputs:
+                ag = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+                if fn_name.startswith("mcp_"):
+                    ag.mcp.schemas = [{"type": "function", "function": {"name": fn_name, "parameters": {}}}]  # type: ignore[attr-defined]
+                state = {"n": 0}
+
+                async def _comp(messages, tools, *, role_label="pe", update_final=False, _fn=fn_name):
+                    state["n"] += 1
+                    if state["n"] == 1:
+                        return harness.LLMReply(
+                            content="checking",
+                            finish_reason="tool_calls",
+                            tool_calls=[{"id": "t1", "type": "function", "function": {"name": _fn, "arguments": "{}"}}],
+                        )
+                    return harness.LLMReply(content="PASS", finish_reason="stop")
+
+                async def _tool(name, raw_args, _out=fake_out, **kwargs):
+                    return _out, None
+
+                ag.complete = _comp  # type: ignore[method-assign]
+                ag.run_tool = _tool  # type: ignore[method-assign]
+                await ag._run_layer2_pe_review("Check", ["/app/out.md"], "sum")
+                self.assertTrue(ag._last_pe_skipped, msg=f"weak output certified PASS: {fn_name} -> {fake_out}")
+                self.assertEqual(ag._last_pe_skip_reason, "no_evidence", msg=fn_name)
+
+            # INCONCLUSIVE verdict marks skipped/inconclusive cleanly (does NOT force rewrite)
+            ag_i = harness.EngineeringAgent(_FakeSession(), cfg, client=object())  # type: ignore[arg-type]
+
+            async def _inc_comp(messages, tools, *, role_label="pe", update_final=False):
+                return harness.LLMReply(content="INCONCLUSIVE: unable to read encrypted PDF", finish_reason="stop")
+
+            ag_i.complete = _inc_comp  # type: ignore[method-assign]
+            ok_i, iss_i = await ag_i._run_layer2_pe_review("Check", ["/app/out.pdf"], "sum")
+            self.assertTrue(ok_i)
+            self.assertTrue(ag_i._last_pe_skipped)
+            self.assertTrue(ag_i._last_pe_inconclusive)
+            self.assertEqual(ag_i._last_pe_skip_reason, "inconclusive")
+            self.assertTrue(iss_i)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

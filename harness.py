@@ -45,6 +45,7 @@ from tools.manifest import build_workspace_manifest
 from tools.pe_gate import (
     PE_SYSTEM_PROMPT,
     backup_deliverables,
+    classify_pe_verdict,
     collect_snapshot,
     filter_readonly_mcp_tools,
     parse_pe_verdict,
@@ -1810,25 +1811,64 @@ class EngineeringAgent:
         allowed_pe_names = {str((t.get("function") or {}).get("name") or "") for t in pe_tool_schemas}
         pe_read_calls = 0
         self._last_pe_skipped = False
+        self._last_pe_skip_reason = ""
+        self._last_pe_inconclusive = False
 
-        def _is_ok_tool_result(txt: str) -> bool:
-            try:
-                obj = json.loads(txt)
-                if isinstance(obj, dict) and obj.get("ok") is False:
+        def _is_meaningful_pe_evidence(fn_name: str, txt: str, img: PendingImage | None) -> bool:
+            if img is not None:
+                return True
+            if not txt or not txt.strip():
+                return False
+            stripped = txt.strip()
+            if fn_name == "manage_facts":
+                try:
+                    obj = json.loads(stripped)
+                    if not isinstance(obj, dict) or obj.get("ok") is not True:
+                        return False
+                    facts = obj.get("facts") or []
+                    if not facts:
+                        return False
+                    # Asserted-only ledger facts without source file or tool verification do not certify review.
+                    return any(
+                        isinstance(f, dict)
+                        and (
+                            bool(str(f.get("source_file") or "").strip())
+                            or str(f.get("evidence_kind") or "asserted") in ("file_observed", "tool_calculated", "verified")
+                        )
+                        for f in facts
+                    )
+                except Exception:
                     return False
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    if obj.get("ok") is False or obj.get("isError") is True:
+                        return False
+                    if fn_name == "read_file" and "dir" in obj and isinstance(obj.get("entries"), list):
+                        return False
+                    if fn_name.startswith("mcp_"):
+                        parts = obj.get("content")
+                        if isinstance(parts, list):
+                            return any(isinstance(p, dict) and str(p.get("text") or "").strip() for p in parts)
             except Exception:
                 pass
             return True
 
         for pe_turn in range(turn_cap):
             usable = self.usable_time_left()
-            if (usable is not None and usable <= 30.0) or self.cum_total_tokens >= self.max_total_tokens:
+            if usable is not None and usable <= 30.0:
                 self._last_pe_skipped = True
+                self._last_pe_skip_reason = "time_budget"
+                return True, []
+            if self.cum_total_tokens >= self.max_total_tokens:
+                self._last_pe_skipped = True
+                self._last_pe_skip_reason = "token_budget"
                 return True, []
             try:
                 reply = await self.complete(pe_msgs, pe_tool_schemas, role_label="pe", update_final=False)
             except _TokenBudgetReached:
                 self._last_pe_skipped = True
+                self._last_pe_skip_reason = "token_budget"
                 return True, []
             self.turns += 1
             await emit_telem(
@@ -1853,7 +1893,8 @@ class EngineeringAgent:
                 continue
             pe_msgs.append(reply.to_assistant_message())
             if not reply.tool_calls:
-                verdict_pass, verdict_issues = parse_pe_verdict(reply.content)
+                verdict_cls, verdict_issues = classify_pe_verdict(reply.content)
+                verdict_pass = verdict_cls == "PASS"
                 usable_now = self.usable_time_left()
                 if verdict_pass and pe_read_calls == 0:
                     if (
@@ -1865,14 +1906,19 @@ class EngineeringAgent:
                             "role": "user",
                             "content": (
                                 "VERDICT REJECTED (NO INSPECTION PERFORMED): You output PASS without "
-                                "completing a successful inspection tool call (`read_file`, `view_pdf`, `view_image`, or `manage_facts`). "
-                                "Read at least one deliverable/source file on disk to verify values "
-                                "and formatting before issuing a PASS verdict."
+                                "completing meaningful evidence inspection (`read_file` on file contents, `view_pdf`, `view_image`, non-error MCP query, or sourced ledger fact). "
+                                "Inspect at least one deliverable/source file on disk before issuing a PASS verdict."
                             ),
                         })
                         continue
                     self._last_pe_skipped = True
+                    self._last_pe_skip_reason = "no_evidence"
                     return True, []
+                if verdict_cls == "INCONCLUSIVE":
+                    self._last_pe_skipped = True
+                    self._last_pe_inconclusive = True
+                    self._last_pe_skip_reason = "inconclusive"
+                    return True, verdict_issues
                 return verdict_pass, verdict_issues
 
             pending_imgs: list[PendingImage] = []
@@ -1888,7 +1934,7 @@ class EngineeringAgent:
                 if (
                     fn_name in allowed_pe_names
                     and (fn_name in ("read_file", "view_pdf", "view_image", "manage_facts") or fn_name.startswith("mcp_"))
-                    and _is_ok_tool_result(out_txt)
+                    and _is_meaningful_pe_evidence(fn_name, out_txt, img)
                 ):
                     pe_read_calls += 1
                 pe_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out_txt})
@@ -1930,14 +1976,22 @@ class EngineeringAgent:
             )
             if final_reply.finish_reason == "length":
                 self._last_pe_skipped = True
+                self._last_pe_skip_reason = "length_cutoff"
                 return True, []
-            final_pass, final_issues = parse_pe_verdict(final_reply.content)
-            if final_pass and pe_read_calls == 0:
+            final_cls, final_issues = classify_pe_verdict(final_reply.content)
+            if final_cls == "PASS" and pe_read_calls == 0:
                 self._last_pe_skipped = True
+                self._last_pe_skip_reason = "no_evidence"
                 return True, []
-            return final_pass, final_issues
+            if final_cls == "INCONCLUSIVE":
+                self._last_pe_skipped = True
+                self._last_pe_inconclusive = True
+                self._last_pe_skip_reason = "inconclusive"
+                return True, final_issues
+            return (final_cls == "PASS"), final_issues
 
         self._last_pe_skipped = True
+        self._last_pe_skip_reason = "time_or_token_budget"
         return True, []
 
     async def solve(self) -> str:
@@ -2324,10 +2378,15 @@ class EngineeringAgent:
                             last_summary,
                             prior_issues=last_pe_issues or None,
                         )
-                        pe_verdict_lbl = "SKIPPED" if self._last_pe_skipped else ("PASS" if pe_ok else "FAIL")
+                        pe_verdict_lbl = (
+                            "INCONCLUSIVE"
+                            if getattr(self, "_last_pe_inconclusive", False)
+                            else ("SKIPPED" if self._last_pe_skipped else ("PASS" if pe_ok else "FAIL"))
+                        )
                         await emit_telem(self.session, "gate_l2", round=pe_reviews_done, verdict=pe_verdict_lbl)
                         if self._last_pe_skipped:
-                            await self.session.log("[gate_l2] skipped due to time or token budget margin")
+                            skip_rsn = getattr(self, "_last_pe_skip_reason", "") or "time_or_token_budget"
+                            await self.session.log(f"[gate_l2] {pe_verdict_lbl.lower()} reason={skip_rsn}")
                             if self.cum_total_tokens >= self.max_total_tokens:
                                 end_reason = "token_budget"
                                 break
@@ -2339,9 +2398,9 @@ class EngineeringAgent:
                                 "content": (
                                     "Independent PE Audit identified discrepancies to resolve:\n"
                                     + "\n".join(f"- {it}" for it in pe_issues)
-                                    + "\nResolve EVERY discrepancy carefully (verify exact values, mechanisms, "
-                                    "and absent-record disclosures in Python) without breaking passing outputs, "
-                                    "using real tool calls."
+                                    + "\nApply the smallest targeted correction for each discrepancy above "
+                                    "(verify exact values, mechanisms, and absent-record disclosures in Python). "
+                                    "Preserve already-verified passing deliverables — do NOT regenerate valid outputs wholesale."
                                 ),
                             })
                             continue

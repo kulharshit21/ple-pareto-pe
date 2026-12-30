@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import time
 from typing import Any
 
 import taskbridge
@@ -673,12 +674,20 @@ _NEGATED_CLEAN_RE = re.compile(
 )
 
 
-def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
-    """Parse PE review response into `(passed, issue_lines)` handling Markdown prefixes cleanly."""
+_INCONCLUSIVE_RE = re.compile(
+    r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*\b(?:INCONCLUSIVE|SKIPPED|UNABLE\s+TO\s+VERIFY|CANNOT\s+VERIFY|AMBIGUOUS)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def classify_pe_verdict(text: str) -> tuple[str, list[str]]:
+    """Classify PE reviewer text into ('PASS' | 'FAIL' | 'INCONCLUSIVE', issue_lines)."""
     clean = (text or "").strip()
     if not clean:
-        return False, ["PE reviewer returned an empty verdict; verify deliverables explicitly and output PASS or FAIL."]
+        return "INCONCLUSIVE", ["PE reviewer returned an empty verdict; verify deliverables explicitly."]
     first_line = clean.splitlines()[0].strip()
+    if _INCONCLUSIVE_RE.match(first_line):
+        return "INCONCLUSIVE", [first_line[:600]]
     if re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*PASS[*_`]*\b", first_line, flags=re.IGNORECASE):
         first_line_check = _NEGATED_CLEAN_RE.sub("", first_line)
         if re.search(
@@ -686,7 +695,7 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
             first_line_check,
             flags=re.IGNORECASE,
         ):
-            return False, [first_line]
+            return "FAIL", [first_line]
         bad_rest = False
         for rln in clean.splitlines()[1:]:
             rln_s = rln.strip()
@@ -704,13 +713,25 @@ def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
                 bad_rest = True
                 break
         if not bad_rest:
-            return True, []
+            return "PASS", []
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     issues = [
         ln for ln in lines
         if not re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?FAIL\s*:?[*_`]*$", ln, flags=re.IGNORECASE)
     ]
-    return False, (issues[:15] if issues else [clean[:600]])
+    if not re.match(r"^(?:[*#_`>\s-]*)(?:verdict\s*:\s*)?[*_`]*FAIL\b", first_line, flags=re.IGNORECASE):
+        if not any(
+            re.search(r"\b(?:FAIL|MISSING|ERROR|DEFECT|DISCREPANC\w*|WRONG|CORRUPT|BROKEN|VIOLAT\w*|INCOMPLETE|UNVERIFIED)\b", ln, flags=re.IGNORECASE)
+            for ln in lines
+        ):
+            return "INCONCLUSIVE", (issues[:15] if issues else [clean[:600]])
+    return "FAIL", (issues[:15] if issues else [clean[:600]])
+
+
+def parse_pe_verdict(text: str) -> tuple[bool, list[str]]:
+    """Backward-compatible wrapper returning True strictly for explicit PASS verdicts."""
+    status, issues = classify_pe_verdict(text)
+    return (status == "PASS"), issues
 
 
 def filter_readonly_mcp_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -878,7 +899,7 @@ async def run_layer1_audit(
                 "No modified or newly created deliverable files were detected inside task workdir. "
                 f"Create all required output files under `{wd_hint}` (or the exact target path in the prompt inside `{workdir or '.'}`, NEVER outside workdir) before finishing."
             )
-        else:
+        elif changed:
             has_deliverable = any(
                 not str(p).startswith("!")
                 and (
@@ -896,27 +917,40 @@ async def run_layer1_audit(
                 )
 
     if changed:
+        # Enforce a single overall L1 wall-time budget across all batches and retries.
+        overall_l1_deadline = time.monotonic() + max(25.0, float(timeout_sec))
         for idx in range(0, len(changed), 80):
             batch = changed[idx : idx + 80]
+            rem_l1 = int(overall_l1_deadline - time.monotonic())
+            if idx > 0 and rem_l1 < 3:
+                remaining_files = len(changed) - idx
+                issues.append(
+                    f"[L1_UNCHECKED] Overall Layer 1 time budget exhausted before batch starting at index {idx} "
+                    f"({remaining_files} file(s) unchecked; status: unchecked)."
+                )
+                break
+            batch_tmo = max(3, min(timeout_sec, max(3, rem_l1)))
             cmd = (
                 f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
                 f"{shlex.quote('1' if require_ifc4 else '0')} 1 <<'__PLE_L1_EOF__'\n"
                 + _L1_CHECK_FILES_SCRIPT
                 + "\n__PLE_L1_EOF__\n"
             )
-            res = await session.exec(cmd, timeout_sec=timeout_sec)
+            res = await session.exec(cmd, timeout_sec=batch_tmo)
             retried_no_scripts = False
             if not exec_succeeded(res):
-                # Retry transient L1 checker failure/timeout once with script execution disabled
-                # so deliverable generators are never executed twice.
-                retried_no_scripts = True
-                cmd_retry = (
-                    f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
-                    f"{shlex.quote('1' if require_ifc4 else '0')} 0 <<'__PLE_L1_EOF__'\n"
-                    + _L1_CHECK_FILES_SCRIPT
-                    + "\n__PLE_L1_EOF__\n"
-                )
-                res = await session.exec(cmd_retry, timeout_sec=timeout_sec)
+                rem_retry = int(overall_l1_deadline - time.monotonic())
+                if rem_retry >= 2 or idx == 0:
+                    # Retry transient L1 checker failure/timeout once with script execution disabled
+                    # so deliverable generators are never executed twice.
+                    retried_no_scripts = True
+                    cmd_retry = (
+                        f"python3 - {shlex.quote(json.dumps(batch))} {shlex.quote(json.dumps(expected_zip_members or []))} "
+                        f"{shlex.quote('1' if require_ifc4 else '0')} 0 <<'__PLE_L1_EOF__'\n"
+                        + _L1_CHECK_FILES_SCRIPT
+                        + "\n__PLE_L1_EOF__\n"
+                    )
+                    res = await session.exec(cmd_retry, timeout_sec=max(2, min(timeout_sec, max(2, rem_retry))))
             if exec_succeeded(res):
                 try:
                     parsed = parse_last_json(exec_output(res), dict)
