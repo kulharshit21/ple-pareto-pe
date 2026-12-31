@@ -1380,13 +1380,31 @@ class TestToolsAndGates(unittest.TestCase):
 
                 # Also verify run_layer1_audit respects remaining session time
                 seen_tmos.clear()
-                ok_r, iss_r, _ = await pe_gate.run_layer1_audit(rs, {}, None, timeout_sec=25, require_deliverables=False)  # type: ignore[arg-type]
+                # Control only the gate clock. Leave asyncio's own monotonic clock running.
+                from unittest.mock import patch
+                with patch.object(pe_gate, "time") as clock:
+                    clock.monotonic.return_value = 100.0
+                    ok_r, iss_r, _ = await pe_gate.run_layer1_audit(
+                        rs, {}, None, timeout_sec=25, require_deliverables=False
+                    )
                 if rem == 0:
                     self.assertEqual(seen_tmos, [])
                     self.assertFalse(ok_r)
                     self.assertTrue(any(it.startswith("[L1_UNCHECKED]") for it in iss_r), msg=iss_r)
                 else:
                     self.assertEqual(seen_tmos, [rem])
+
+                # A fractional second elapsed. The gate must round down or skip.
+                seen_tmos.clear()
+                with patch.object(pe_gate, "time") as clock:
+                    clock.monotonic.side_effect = [100.0, 100.25]
+                    delayed_ok, delayed_issues, _ = await pe_gate.run_layer1_audit(
+                        rs, {}, None, timeout_sec=25, require_deliverables=False
+                    )
+                self.assertEqual(seen_tmos, [rem - 1] if rem >= 2 else [])
+                if rem < 2:
+                    self.assertFalse(delayed_ok)
+                    self.assertTrue(any(it.startswith("[L1_UNCHECKED]") for it in delayed_issues))
 
             # 3) Snapshot collection failure (exec error, timeout, malformed JSON) emits [L1_UNCHECKED],
             #    never certifies clean pass (require_deliverables=False), never emits wrong missing-file
